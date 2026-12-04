@@ -891,6 +891,11 @@ class RecommendationService:
                 )
 
         # Check cache for pre-generated suggestions (used when count is 1)
+        if _local_office_enabled(
+            ai_service, occasion, weather, include_items, single_outfit
+        ):
+            use_cache = False
+
         if use_cache and count == 1:
             while True:
                 cached = await pop_suggestion(user.id, occasion, include_items=include_items)
@@ -999,7 +1004,16 @@ class RecommendationService:
         )
 
         try:
-            result = await ai_service.generate_text(prompt, return_metadata=True)
+            if _local_office_enabled(
+                ai_service, occasion, weather, include_items, single_outfit
+            ):
+                result = await _local_office_generate(
+                    ai_service, items_text, number_map
+                )
+            else:
+                result = await ai_service.generate_text(
+                    prompt, return_metadata=True
+                )
             logger.info(
                 f"AI recommendation generated (model: {result.model}, endpoint: {result.endpoint})"
             )
@@ -1150,3 +1164,225 @@ class InsufficientWardrobeError(Coded, Exception):
 
 class AIRecommendationError(Coded, Exception):
     code = "AI_SERVICE_UNAVAILABLE"
+
+
+# LOCAL STRUCTURED OFFICE GENERATOR
+
+def _local_office_endpoint(ai_service):
+    from urllib.parse import urlsplit
+
+    for endpoint in ai_service._endpoints:
+        if not endpoint.enabled:
+            continue
+        if (
+            endpoint.text_model == "gemma4:e2b"
+            and urlsplit(endpoint.url).hostname
+            in ("ollama", "wardrowbe-ollama")
+        ):
+            return endpoint
+        return None
+
+    return None
+
+
+def _local_office_enabled(
+    ai_service, occasion, weather, include_items, single_outfit
+):
+    return (
+        str(occasion).lower() == "office"
+        and weather.feels_like is not None
+        and 0 <= weather.feels_like <= 7
+        and weather.precipitation_chance == 0
+        and not include_items
+        and not single_outfit
+        and _local_office_endpoint(ai_service) is not None
+    )
+
+
+async def _local_office_generate(ai_service, items_text, number_map):
+    import json
+    import re
+    import httpx
+    import time
+    from types import SimpleNamespace
+
+    start = time.monotonic()
+
+    slots = {
+        "top": [],
+        "bottom": [],
+        "footwear": [],
+        "outerwear": []
+    }
+
+    for number, line in re.findall(
+        r"^\[(\d+)\]\s+(.+)$", items_text, re.M
+    ):
+        parts = line.split(" | ")
+        named = parts[0].startswith(chr(34))
+
+        name = parts[0].strip(chr(34))
+        category = parts[1] if named else parts[0]
+        category = category.lower()
+
+        if not named and len(parts) > 1:
+            name = parts[1] + " " + parts[0]
+
+        label = "[{}] {}".format(number, name)
+        text = line.lower()
+
+        if re.search(
+            r"sweatpants|dress shoes|running shoes", text
+        ):
+            continue
+
+        if "wool bomber" in text:
+            slots["outerwear"].append(label)
+        elif re.search(r"jeans|chinos", category):
+            slots["bottom"].append(label)
+        elif re.search(r"sneakers|boots", category):
+            slots["footwear"].append(label)
+        elif re.search(
+            r"sweater|flannel|henley|rugby|button-down|sweatshirt",
+            category
+        ):
+            slots["top"].append(label)
+
+    for slot, choices in slots.items():
+        if not choices:
+            raise ValueError(
+                "Structured office generator: no candidates for "
+                + slot
+            )
+
+    logger.info(
+        "Structured office candidates: %s",
+        {slot: len(items) for slot, items in slots.items()}
+    )
+
+    properties = {
+        slot: {"type": "string", "enum": choices}
+        for slot, choices in slots.items()
+    }
+
+    schema = {
+        "type": "object",
+        "properties": {
+            "outfits": {
+                "type": "array",
+                "minItems": 3,
+                "maxItems": 3,
+                "items": {
+                    "type": "object",
+                    "properties": properties,
+                    "required": list(properties),
+                    "additionalProperties": False
+                }
+            }
+        },
+        "required": ["outfits"],
+        "additionalProperties": False
+    }
+
+    prompt = (
+        "Create three distinct casual office outfits. "
+        "The weather is cold. "
+        "Prefer understated outfits with one intentional detail. "
+        "Coordinate colors naturally. "
+        "Select one garment from each clothing slot. "
+        "Vary tops, bottoms and footwear across outfits. "
+        "The same jacket may be reused. "
+        "Return JSON only.\n\n"
+        + json.dumps(slots, indent=2)
+    )
+
+    endpoint = _local_office_endpoint(ai_service)
+
+    body = {
+        "model": endpoint.text_model,
+        "messages": [
+            {"role": "user", "content": prompt}
+        ],
+        "stream": False,
+        "temperature": 0.4,
+        "reasoning_effort": "none",
+        "max_tokens": 1000,
+        "response_format": {
+            "type": "json_schema",
+            "json_schema": {
+                "name": "office_outfits",
+                "strict": True,
+                "schema": schema
+            }
+        }
+    }
+
+    async with httpx.AsyncClient(timeout=85) as client:
+        response = await client.post(
+            endpoint.url.rstrip("/") + "/chat/completions",
+            json=body,
+            headers=ai_service._get_headers()
+        )
+        response.raise_for_status()
+
+    data = response.json()
+    content = data["choices"][0]["message"]["content"]
+    selected = json.loads(content)["outfits"]
+
+    if len(selected) != 3:
+        raise ValueError("Expected exactly three outfits")
+
+    outfits = []
+    seen = set()
+
+    for look in selected:
+        numbers = []
+        names = {}
+
+        for slot, choices in slots.items():
+            value = look[slot]
+
+            if value not in choices:
+                raise ValueError("Invalid selection: " + value)
+
+            match = re.match(r"^\[(\d+)\]\s+(.+)$", value)
+            number = int(match.group(1))
+
+            if number not in number_map:
+                raise ValueError("Unknown garment number")
+
+            numbers.append(number)
+            names[slot] = match.group(2)
+
+        key = tuple(numbers)
+
+        if key in seen or len(set(numbers)) != 4:
+            raise ValueError("Duplicate outfit or garment")
+
+        seen.add(key)
+
+        outfits.append({
+            "items": numbers,
+            "headline": (
+                names["top"] + " & " + names["bottom"]
+            ),
+            "highlights": [
+                names["top"] + " paired with " + names["bottom"] + ".",
+                names["footwear"] + " with " + names["outerwear"] + "."
+            ],
+            "styling_tip": (
+                "Wear the jacket for the commute and remove it indoors."
+            )
+        })
+
+    logger.info(
+        "Structured office generation completed: %s outfits in %.1fs",
+        len(outfits),
+        time.monotonic() - start
+    )
+
+    return SimpleNamespace(
+        content=json.dumps({"outfits": outfits}),
+        model=endpoint.text_model,
+        endpoint=endpoint.name
+    )
