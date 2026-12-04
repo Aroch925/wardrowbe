@@ -1,11 +1,16 @@
+import asyncio
 import hashlib
 import json
 import logging
 import re
+import time
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
+from itertools import product
+from urllib.parse import urlsplit
 from uuid import UUID
 
+import httpx
 from sqlalchemy import and_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
@@ -23,8 +28,18 @@ from app.models.outfit import (
 )
 from app.models.preference import UserPreference
 from app.models.user import User
-from app.services.ai_service import AIResponseTruncatedError, AIService, require_internal_ai
+from app.services.ai_service import (
+    AIEndpointConfig,
+    AIResponseTruncatedError,
+    AIService,
+    require_internal_ai,
+)
 from app.services.item_scorer import (
+    SENSITIVITY_SHIFT,
+    _preference_score,
+    _resolve_temp_thresholds,
+    _season_score,
+    _weather_score,
     get_season,
     rain_likely,
     rank_by_fit,
@@ -56,6 +71,7 @@ from app.utils.preference_defaults import (
     DEFAULT_TEMPERATURE_SENSITIVITY,
 )
 from app.utils.prompts import PAIRS_WELL_WITH, load_prompt, picked_item_ids
+from app.utils.scales import DEFAULT_COLD_THRESHOLD
 from app.utils.timezone import get_user_now, get_user_today
 
 logger = logging.getLogger(__name__)
@@ -891,10 +907,14 @@ class RecommendationService:
                 )
 
         # Check cache for pre-generated suggestions (used when count is 1)
-        if _local_office_enabled(
-            ai_service, occasion, weather, include_items, single_outfit
-        ):
-            use_cache = False
+        if _local_office_enabled(occasion, include_items, single_outfit):
+            endpoint = _local_office_endpoint(ai_service)
+            if endpoint:
+                # Old caches are keyed by broad weather bands and can contain generic outfits.
+                return await self._generate_local_office(
+                    ai_service, endpoint, candidates, user, weather, occasion, exclude_items,
+                    source, scheduled_date, count, item_type_map,
+                )
 
         if use_cache and count == 1:
             while True:
@@ -1004,16 +1024,7 @@ class RecommendationService:
         )
 
         try:
-            if _local_office_enabled(
-                ai_service, occasion, weather, include_items, single_outfit
-            ):
-                result = await _local_office_generate(
-                    ai_service, items_text, number_map
-                )
-            else:
-                result = await ai_service.generate_text(
-                    prompt, return_metadata=True
-                )
+            result = await ai_service.generate_text(prompt, return_metadata=True)
             logger.info(
                 f"AI recommendation generated (model: {result.model}, endpoint: {result.endpoint})"
             )
@@ -1131,6 +1142,62 @@ class RecommendationService:
                 "AI service is not available. Please check your AI endpoint configuration in Settings."
             ) from e
 
+    async def _generate_local_office(
+        self,
+        ai_service: AIService,
+        endpoint: AIEndpointConfig,
+        candidates: list[ClothingItem],
+        user: User,
+        weather: WeatherData,
+        occasion: str,
+        exclude_items: list[UUID],
+        source: OutfitSource,
+        scheduled_date: date | None,
+        count: int,
+        item_type_map: dict[UUID, str],
+    ) -> list[Outfit]:
+        latitude = float(user.location_lat) if user.location_lat is not None else None
+        season = get_season(get_user_today(user).month, latitude)
+        slots, commute_note = _local_office_slots(candidates, weather, user.preferences, season)
+        for slot in ("top", "bottom", "footwear"):
+            if not slots[slot]:
+                raise AIRecommendationError(
+                    f"No available casual office {slot} to complete this outfit.",
+                    code="OUTFIT_INCOMPLETE",
+                )
+
+        preferences_text = self._format_preferences_for_prompt(user.preferences)
+        outfits, number_map = await _local_office_generate(
+            ai_service, endpoint, slots, weather, preferences_text, commute_note, count
+        )
+
+        # A garment can be archived, deleted or sent to the wash during inference.
+        available = await self.get_candidate_items(
+            user, weather, occasion, user.preferences, exclude_items
+        )
+        available_ids = {item.id for item in available}
+        validated = []
+        for outfit_data in outfits:
+            picked_ids = [number_map[number] for number in outfit_data["items"]]
+            item_ids = resolve_outfit_items(outfit_data, number_map, item_type_map, None, False)
+            if (
+                set(item_ids) != set(picked_ids)
+                or not set(item_ids) <= available_ids
+                or missing_regions(item_ids, item_type_map)
+            ):
+                raise AIRecommendationError(
+                    "An office outfit could not be completed with the available garments.",
+                    code="OUTFIT_INCOMPLETE",
+                )
+            validated.append((outfit_data, item_ids))
+
+        return [
+            await self._save_outfit(
+                data, item_ids, item_type_map, user, weather, occasion, source, scheduled_date
+            )
+            for data, item_ids in validated
+        ]
+
     async def generate_recommendation(
         self,
         user: User,
@@ -1166,223 +1233,360 @@ class AIRecommendationError(Coded, Exception):
     code = "AI_SERVICE_UNAVAILABLE"
 
 
-# LOCAL STRUCTURED OFFICE GENERATOR
+# Local structured office generator. Other occasions, mandatory garments and
+# single-outfit requests continue through Wardrowbe's standard recommendation path.
+_OFFICE_TOPS = {"shirt", "t-shirt", "top", "sweater", "sweatshirt", "polo", "blouse", "hoodie"}
+_OFFICE_OUTERWEAR = {"jacket", "coat", "poncho"}
+_OFFICE_BOTTOM_EXCLUSION = re.compile(r"\b(sweat\s*pants|joggers?|track pants|tracksuit)\b")
+_OFFICE_SHOE_EXCLUSION = re.compile(
+    r"\b(dress shoes?|oxfords?|derbies|derby shoes?|"
+    r"(?:running|training|athletic)(?: (?:shoes?|sneakers?|trainers?))?)\b"
+)
+_RUNNING_SHOE_DESCRIPTION = re.compile(
+    r"\b(?:running (?:shoes?|sneakers?|trainers?|footwear)|"
+    r"(?:designed|made|built) for (?:road |trail )?running)\b",
+    re.IGNORECASE,
+)
+_RAIN_SHELL = re.compile(r"\b(waterproof|rain ?(?:shell|coat|jacket)|poncho|gore tex)\b")
+_WIND_SHELL = re.compile(r"\b(windproof|wind ?(?:breaker|shell|jacket)|3 in 1 winter jacket)\b")
+_HEAVY_WINTER = re.compile(r"\b(3 in 1 winter jacket|heavy winter|heavy insulated|expedition)\b")
+_INSULATED = re.compile(r"\b(down|puffer|insulated|insulation|quilted)\b")
+_LINED = re.compile(r"\b(sherpa|shearling|fleece lined)\b")
+_LIGHT_JACKET = re.compile(r"\b(harrington|coach jacket|overshirt|lightweight|windbreaker)\b")
+_OFFICE_SLOT_LIMITS = {"top": 12, "bottom": 8, "footwear": 6, "outerwear": 6}
+_OFFICE_INFERENCE_TIMEOUT = 35
+_OFFICE_WIND_KMH = 30
+_OFFICE_DEEP_COLD = (20 - 32) * 5 / 9
+_OFFICE_WARM_JACKET = (45 - 32) * 5 / 9
+_OFFICE_OPTIONAL_JACKET = (55 - 32) * 5 / 9
+_OFFICE_NO_JACKET = (65 - 32) * 5 / 9
 
-def _local_office_endpoint(ai_service):
-    from urllib.parse import urlsplit
 
-    for endpoint in ai_service._endpoints:
-        if not endpoint.enabled:
-            continue
-        if (
-            endpoint.text_model == "gemma4:e2b"
-            and urlsplit(endpoint.url).hostname
-            in ("ollama", "wardrowbe-ollama")
-        ):
-            return endpoint
-        return None
-
+def _local_office_endpoint(ai_service: AIService) -> AIEndpointConfig | None:
+    endpoint = next((item for item in ai_service._endpoints if item.enabled), None)
+    if (
+        endpoint
+        and endpoint.text_model == "gemma4:e2b"
+        and urlsplit(endpoint.url).hostname in {"ollama", "wardrowbe-ollama"}
+    ):
+        return endpoint
     return None
 
 
-def _local_office_enabled(
-    ai_service, occasion, weather, include_items, single_outfit
-):
-    return (
-        str(occasion).lower() == "office"
-        and weather.feels_like is not None
-        and 0 <= weather.feels_like <= 7
-        and weather.precipitation_chance == 0
-        and not include_items
-        and not single_outfit
-        and _local_office_endpoint(ai_service) is not None
-    )
+def _local_office_enabled(occasion: str, include_items: list[UUID], single_outfit: bool) -> bool:
+    return str(occasion).lower() == "office" and not include_items and not single_outfit
 
 
-async def _local_office_generate(ai_service, items_text, number_map):
-    import json
-    import re
-    import httpx
-    import time
-    from types import SimpleNamespace
+def _garment_terms(*values: str | None) -> str:
+    return re.sub(r"[^a-z0-9]+", " ", " ".join(value for value in values if value).lower()).strip()
 
-    start = time.monotonic()
 
-    slots = {
-        "top": [],
-        "bottom": [],
-        "footwear": [],
-        "outerwear": []
-    }
-
-    for number, line in re.findall(
-        r"^\[(\d+)\]\s+(.+)$", items_text, re.M
+def _office_indoor_slot(item: ClothingItem) -> str | None:
+    item_type = (item.type or "").lower()
+    subtype = _garment_terms(item.subtype)
+    formality = (item.formality or "").lower()
+    if formality in {"formal", "very-formal"}:
+        return None
+    if item_type in _OFFICE_TOPS:
+        return "top"
+    if item_type in {"jeans", "pants"} and not _OFFICE_BOTTOM_EXCLUSION.search(subtype):
+        return "bottom"
+    if item_type in {"sneakers", "boots"} or (
+        item_type == "shoes" and re.search(r"\b(sneakers?|trainers?|boots?)\b", subtype)
     ):
-        parts = line.split(" | ")
-        named = parts[0].startswith(chr(34))
-
-        name = parts[0].strip(chr(34))
-        category = parts[1] if named else parts[0]
-        category = category.lower()
-
-        if not named and len(parts) > 1:
-            name = parts[1] + " " + parts[0]
-
-        label = "[{}] {}".format(number, name)
-        text = line.lower()
-
-        if re.search(
-            r"sweatpants|dress shoes|running shoes", text
+        if (
+            _OFFICE_SHOE_EXCLUSION.search(subtype)
+            or "athletic" in (item.style or [])
+            or _RUNNING_SHOE_DESCRIPTION.search(item.ai_description or "")
         ):
-            continue
+            return None
+        return "footwear"
+    return None
 
-        if "wool bomber" in text:
-            slots["outerwear"].append(label)
-        elif re.search(r"jeans|chinos", category):
-            slots["bottom"].append(label)
-        elif re.search(r"sneakers|boots", category):
-            slots["footwear"].append(label)
-        elif re.search(
-            r"sweater|flannel|henley|rugby|button-down|sweatshirt",
-            category
-        ):
-            slots["top"].append(label)
 
-    for slot, choices in slots.items():
-        if not choices:
-            raise ValueError(
-                "Structured office generator: no candidates for "
-                + slot
-            )
+@dataclass(frozen=True)
+class OfficeOuterwear:
+    item: ClothingItem
+    warmth: int
+    rain_shell: bool
+    wind_shell: bool
 
-    logger.info(
-        "Structured office candidates: %s",
-        {slot: len(items) for slot, items in slots.items()}
+
+def _office_outerwear(item: ClothingItem) -> OfficeOuterwear:
+    kind = _garment_terms(item.type, item.subtype, item.material)
+    subtype = _garment_terms(item.subtype)
+    winter = "winter" in (item.season or []) and "all-season" not in (item.season or [])
+    rain_shell = bool(_RAIN_SHELL.search(kind))
+    wind_shell = rain_shell or bool(_WIND_SHELL.search(kind))
+
+    # Sherpa lining can be recorded in the caption with the shell fabric as the
+    # primary material. Names and brands are never used to classify a garment.
+    lining = _garment_terms(item.ai_description)
+    if _HEAVY_WINTER.search(kind) or (subtype == "parka" and winter):
+        warmth = 4
+    elif _INSULATED.search(kind) or (item.type == "coat" and winter and "wool" in kind):
+        warmth = 3
+    elif _LINED.search(kind) or _LINED.search(lining) or (
+        _garment_terms(item.material) in {"wool", "fleece"}
+    ):
+        warmth = 2
+    elif rain_shell or wind_shell or _LIGHT_JACKET.search(kind):
+        warmth = 0
+    else:
+        warmth = 1
+    return OfficeOuterwear(item, warmth, rain_shell, wind_shell)
+
+
+def _office_commute(
+    weather: WeatherData, preferences: UserPreference | None
+) -> tuple[float, float, bool, bool]:
+    cold_threshold, hot_threshold = _resolve_temp_thresholds(preferences)
+    shift = max(-SENSITIVITY_SHIFT, min(SENSITIVITY_SHIFT, cold_threshold - DEFAULT_COLD_THRESHOLD))
+    apparent = weather.feels_like if weather.feels_like is not None else weather.temperature
+    forecast = scoring_temp_range(weather)
+    if forecast:
+        apparent = min(apparent, forecast[0])
+    wet = rain_likely(weather) or weather.precipitation_mm > 0 or bool(
+        re.search(r"rain|drizzle|thunderstorm|sleet", weather.condition or "", re.IGNORECASE)
+    )
+    windy = weather.wind_speed >= _OFFICE_WIND_KMH
+    return apparent - shift, min(_OFFICE_NO_JACKET, hot_threshold - shift), wet, windy
+
+
+def _office_jackets(
+    jackets: list[OfficeOuterwear], weather: WeatherData, preferences: UserPreference | None
+) -> tuple[list[OfficeOuterwear], bool, str]:
+    temperature, warm_limit, wet, windy = _office_commute(weather, preferences)
+    if temperature < _OFFICE_DEEP_COLD:
+        minimum, maximum = 4, 4
+    elif temperature < 0:
+        minimum, maximum = 3, 4
+    elif temperature < _OFFICE_WARM_JACKET:
+        minimum, maximum = 2, 4
+    elif temperature < _OFFICE_OPTIONAL_JACKET:
+        minimum, maximum = 0, 2
+    else:
+        minimum, maximum = 0, 1
+
+    needs_layer = temperature < _OFFICE_OPTIONAL_JACKET
+    if temperature > warm_limit and not (wet or windy or needs_layer):
+        return [], False, ""
+
+    suitable = [jacket for jacket in jackets if minimum <= jacket.warmth <= maximum]
+    if wet or windy:
+        protected = [jacket for jacket in suitable if (jacket.rain_shell if wet else jacket.wind_shell)]
+        if protected:
+            return protected, True, ""
+        protection = "rain" if wet else "wind"
+        if not suitable:
+            need = f"both warmth and {protection} protection" if minimum else f"{protection} protection"
+            return [], False, f"No available jacket provides suitable {need} for the commute."
+        return (
+            suitable if needs_layer else [],
+            needs_layer,
+            f"No available jacket in this warmth range has confirmed {protection} protection.",
+        )
+
+    if needs_layer and not suitable:
+        return [], False, "No available jacket meets the warmth needs of the commute."
+    return suitable, needs_layer, ""
+
+
+def _local_office_slots(
+    candidates: list[ClothingItem],
+    weather: WeatherData,
+    preferences: UserPreference | None,
+    season: str,
+) -> tuple[dict[str, list[ClothingItem | None]], str]:
+    slots: dict[str, list[ClothingItem | None]] = {slot: [] for slot in _OFFICE_SLOT_LIMITS}
+    indoor = {}
+    for item in candidates:
+        slot = _office_indoor_slot(item)
+        if slot:
+            indoor[item.id] = (item, slot)
+    # The user's office dress code matches Wardrowbe's casual formality profile.
+    ranked = rank_by_fit(
+        [item for item, _ in indoor.values()], weather, "casual", season, preferences, None
+    )
+    for item_id in ranked:
+        item, slot = indoor[item_id]
+        if len(slots[slot]) < _OFFICE_SLOT_LIMITS[slot]:
+            slots[slot].append(item)
+
+    eligible, required, note = _office_jackets(
+        [
+            _office_outerwear(item)
+            for item in candidates
+            if (item.type or "").lower() in _OFFICE_OUTERWEAR
+        ],
+        weather,
+        preferences,
     )
 
-    properties = {
-        slot: {"type": "string", "enum": choices}
-        for slot, choices in slots.items()
-    }
+    def commute_rank(option: OfficeOuterwear) -> tuple[float, date]:
+        item = option.item
+        fit = (
+            _weather_score(item, weather, preferences)
+            * _season_score(item, season, weather, preferences)
+            * _preference_score(item, preferences, None)
+        )
+        return -fit, item.last_worn_at or date.min
 
+    eligible.sort(key=commute_rank)
+    slots["outerwear"] = [option.item for option in eligible[:_OFFICE_SLOT_LIMITS["outerwear"]]]
+    if not required:
+        slots["outerwear"].append(None)
+    return slots, note
+
+
+def _office_label(item: ClothingItem) -> str:
+    terms = [
+        item.subtype or item.type,
+        ", ".join(item.colors or []) or item.primary_color,
+        item.material,
+        item.pattern if item.pattern != "solid" else None,
+    ]
+    return ", ".join(term for term in terms if term)
+
+
+def _office_selection(
+    raw: object, options: dict[str, dict[str, ClothingItem | None]], count: int
+) -> list[tuple[str, ...]]:
+    if not isinstance(raw, dict) or not isinstance(raw.get("outfits"), list):
+        return []
+    selected = []
+    for outfit in raw["outfits"][:count]:
+        if not isinstance(outfit, dict) or outfit.keys() != options.keys():
+            continue
+        if not all(isinstance(outfit[slot], str) and outfit[slot] in choices
+                   for slot, choices in options.items()):
+            continue
+        key = tuple(outfit[slot] for slot in options)
+        if key not in selected:
+            selected.append(key)
+    return selected
+
+
+async def _local_office_generate(
+    ai_service: AIService,
+    endpoint: AIEndpointConfig,
+    slots: dict[str, list[ClothingItem | None]],
+    weather: WeatherData,
+    preferences_text: str,
+    commute_note: str,
+    count: int,
+) -> tuple[list[dict], dict[int, UUID]]:
+    start = time.monotonic()
+    number_map = {}
+    options = {}
+    for slot, items in slots.items():
+        choices = {}
+        for item in items:
+            if item is None:
+                choices["none"] = None
+            else:
+                number = len(number_map) + 1
+                number_map[number] = item.id
+                choices[str(number)] = item
+        options[slot] = choices
+
+    combinations = list(product(*(choices for choices in options.values())))
+    count = min(count, 3, len(combinations))
+    properties = {slot: {"type": "string", "enum": list(choices)} for slot, choices in options.items()}
     schema = {
         "type": "object",
         "properties": {
             "outfits": {
-                "type": "array",
-                "minItems": 3,
-                "maxItems": 3,
+                "type": "array", "minItems": count, "maxItems": count,
                 "items": {
-                    "type": "object",
-                    "properties": properties,
-                    "required": list(properties),
-                    "additionalProperties": False
-                }
+                    "type": "object", "properties": properties,
+                    "required": list(properties), "additionalProperties": False,
+                },
             }
         },
         "required": ["outfits"],
-        "additionalProperties": False
+        "additionalProperties": False,
     }
-
+    catalog = {
+        slot: {key: _office_label(item) if item is not None else "no jacket"
+               for key, item in choices.items()}
+        for slot, choices in options.items()
+    }
     prompt = (
-        "Create three distinct casual office outfits. "
-        "The weather is cold. "
-        "Prefer understated outfits with one intentional detail. "
-        "Coordinate colors naturally. "
-        "Select one garment from each clothing slot. "
-        "Vary tops, bottoms and footwear across outfits. "
-        "The same jacket may be reused. "
-        "Return JSON only.\n\n"
-        + json.dumps(slots, indent=2)
+        f"Choose {count} distinct casual office outfits by ID from these slots. "
+        "Use one choice per slot. Favor understated color coordination with one intentional detail. "
+        "Respect explicit preferences. Vary combinations. "
+        "Vary jackets only when equally practical for the commute. "
+        "Return only the JSON selections.\n"
+        f"Feels like {weather.feels_like} C, {weather.condition}.\n"
+        f"{preferences_text}\n{json.dumps(catalog, ensure_ascii=False)}"
     )
-
-    endpoint = _local_office_endpoint(ai_service)
-
     body = {
         "model": endpoint.text_model,
-        "messages": [
-            {"role": "user", "content": prompt}
-        ],
+        "messages": [{"role": "user", "content": prompt}],
         "stream": False,
         "temperature": 0.4,
         "reasoning_effort": "none",
-        "max_tokens": 1000,
+        "max_tokens": 320,
         "response_format": {
             "type": "json_schema",
-            "json_schema": {
-                "name": "office_outfits",
-                "strict": True,
-                "schema": schema
-            }
-        }
+            "json_schema": {"name": "office_outfits", "strict": True, "schema": schema},
+        },
     }
 
-    async with httpx.AsyncClient(timeout=85) as client:
-        response = await client.post(
-            endpoint.url.rstrip("/") + "/chat/completions",
-            json=body,
-            headers=ai_service._get_headers()
+    logger.info("Structured office candidates: %s", {slot: len(items) for slot, items in slots.items()})
+    selected = []
+    try:
+        async with asyncio.timeout(_OFFICE_INFERENCE_TIMEOUT):
+            async with httpx.AsyncClient(timeout=_OFFICE_INFERENCE_TIMEOUT) as client:
+                response = await client.post(
+                    endpoint.url.rstrip("/") + "/chat/completions",
+                    json=body,
+                    headers=ai_service._get_headers(),
+                )
+                response.raise_for_status()
+        content = response.json()["choices"][0]["message"]["content"]
+        selected = _office_selection(json.loads(content), options, count)
+    except (httpx.HTTPError, TimeoutError, ValueError, TypeError, KeyError, IndexError) as exc:
+        logger.warning("Structured office inference returned no usable response (%s)", type(exc).__name__)
+
+    model_count = len(selected)
+    while len(selected) < count:
+        # Keep valid model choices and fill only from the same vetted inventory.
+        # Product order preserves suitability ranks when alternatives overlap equally.
+        choice = min(
+            (combo for combo in combinations if combo not in selected),
+            key=lambda combo: sum(
+                proposed == used
+                for outfit in selected
+                for proposed, used in zip(combo[:3], outfit[:3], strict=True)
+            ),
         )
-        response.raise_for_status()
-
-    data = response.json()
-    content = data["choices"][0]["message"]["content"]
-    selected = json.loads(content)["outfits"]
-
-    if len(selected) != 3:
-        raise ValueError("Expected exactly three outfits")
+        selected.append(choice)
 
     outfits = []
-    seen = set()
-
-    for look in selected:
-        numbers = []
-        names = {}
-
-        for slot, choices in slots.items():
-            value = look[slot]
-
-            if value not in choices:
-                raise ValueError("Invalid selection: " + value)
-
-            match = re.match(r"^\[(\d+)\]\s+(.+)$", value)
-            number = int(match.group(1))
-
-            if number not in number_map:
-                raise ValueError("Unknown garment number")
-
-            numbers.append(number)
-            names[slot] = match.group(2)
-
-        key = tuple(numbers)
-
-        if key in seen or len(set(numbers)) != 4:
-            raise ValueError("Duplicate outfit or garment")
-
-        seen.add(key)
-
+    for index, selection in enumerate(selected):
+        garments = [options[slot][key] for slot, key in zip(options, selection, strict=True)]
+        names = [item.name or _office_label(item) for item in garments if item is not None]
+        top, bottom, footwear = names[:3]
+        highlights = [f"{top} paired with {bottom}.", f"Finish with {footwear}."]
+        style_note = f"Pair {top} with {bottom}."
+        if len(names) == 4:
+            highlights[1] = f"{footwear} with {names[3]} for the commute."
+            style_note = f"Wear {names[3]} for the commute and remove it indoors."
+        if commute_note:
+            style_note = f"{style_note} {commute_note}"
         outfits.append({
-            "items": numbers,
-            "headline": (
-                names["top"] + " & " + names["bottom"]
-            ),
-            "highlights": [
-                names["top"] + " paired with " + names["bottom"] + ".",
-                names["footwear"] + " with " + names["outerwear"] + "."
-            ],
-            "styling_tip": (
-                "Wear the jacket for the commute and remove it indoors."
-            )
+            "items": [int(key) for key in selection if key != "none"],
+            "headline": f"{top} & {bottom}",
+            "highlights": highlights,
+            "styling_tip": style_note,
+            "_ai_model": endpoint.text_model if index < model_count else None,
+            "_ai_endpoint": endpoint.name if index < model_count else None,
         })
 
     logger.info(
-        "Structured office generation completed: %s outfits in %.1fs",
-        len(outfits),
-        time.monotonic() - start
+        "Structured office generation completed: %s outfits (%s model, %s deterministic) in %.1fs",
+        len(outfits), model_count, len(outfits) - model_count, time.monotonic() - start,
     )
-
-    return SimpleNamespace(
-        content=json.dumps({"outfits": outfits}),
-        model=endpoint.text_model,
-        endpoint=endpoint.name
-    )
+    return outfits, number_map
