@@ -57,7 +57,7 @@ def test_dual_roles_respect_occasion_rules_and_exclude_winter_shells():
     assert rec._midlayer_kind(office, flannel) == "open shirt"
     assert rec._structured_indoor_slot(office, sweater) == "top"
     assert rec._midlayer_kind(office, sweater) == "pullover"
-    assert rec._structured_indoor_slot(social, zip_hoodie) == "top"
+    assert rec._structured_indoor_slot(social, zip_hoodie) is None
     assert rec._midlayer_kind(social, zip_hoodie) == "zip hoodie"
     assert rec._midlayer_kind(lounge, cardigan) == "cardigan"
     assert rec._midlayer_kind(lounge, flannel) is None
@@ -160,7 +160,7 @@ async def test_model_cannot_reuse_a_layer_id_and_fallback_stays_compatible(
 ):
     profile = rec._structured_profile("office")
     tee = garment("t-shirt")
-    dual = garment("shirt" if duplicate_role == "top" else "jacket", "overshirt")
+    dual = garment("shirt", "flannel") if duplicate_role == "top" else garment("jacket", "overshirt")
     slot_options = {
         "top": [tee, dual] if duplicate_role == "top" else [tee],
         "bottom": [garment("jeans")],
@@ -172,7 +172,7 @@ async def test_model_cannot_reuse_a_layer_id_and_fallback_stays_compatible(
     def invalid(body):
         catalog = json.loads(body["messages"][0]["content"].splitlines()[-1])
         picks = {slot: next(iter(opts)) for slot, opts in catalog.items()}
-        existing = next(key for key, label in catalog[duplicate_role].items() if "overshirt" in label)
+        existing = next(key for key, label in catalog[duplicate_role].items() if dual.subtype in label)
         picks[duplicate_role] = existing
         picks["midlayer"] = existing
         return {"choices": [{"message": {"content": json.dumps({"outfits": [picks]})}}]}

@@ -379,12 +379,14 @@ def test_profile_restrictions_use_category_metadata():
         return slots
 
     social = profile_slots("party")
-    assert {graphics, graphic_subtype, plain, hoodie} <= set(social["top"])
+    assert {graphics, graphic_subtype, plain} <= set(social["top"])
+    assert hoodie not in social["top"]
     assert athletic not in social["top"]
     assert set(social["bottom"]) == {jeans, distressed, chinos}
     assert social["footwear"] == [sneakers]
     office = profile_slots("office")
-    assert graphics in office["top"]
+    assert plain in office["top"]
+    assert not {graphics, graphic_subtype, hoodie} & set(office["top"])
     assert sweats not in office["bottom"]
     assert office["footwear"] == [sneakers]
     elevated = profile_slots("date")
@@ -392,7 +394,8 @@ def test_profile_restrictions_use_category_metadata():
     assert set(elevated["bottom"]) == {chinos, jeans}
     assert set(elevated["footwear"]) == {sneakers, oxfords}
     lounge = profile_slots("lounge")
-    assert {graphics, graphic_subtype, plain, hoodie} <= set(lounge["top"])
+    assert {graphics, graphic_subtype, plain} <= set(lounge["top"])
+    assert hoodie not in lounge["top"]
     assert lounge["bottom"] == [sweats]
     assert lounge["footwear"] == [None, slippers]
 
@@ -484,6 +487,7 @@ async def test_profile_and_alias_through_suggestion_api(
         garment("polo", name="Cotton polo"),
         garment("sweater", name="Regular sweater"),
         garment("t-shirt", name="Print tee", pattern="graphic"),
+        garment("t-shirt", name="Plain tee"),
         garment("pants", "chinos"),
         garment("pants", "sweatpants"),
         garment("pants", "joggers"),
@@ -518,8 +522,12 @@ async def test_profile_and_alias_through_suggestion_api(
     assert len(outfits) == 3
     assert len({frozenset(item["id"] for item in outfit["items"]) for outfit in outfits}) == 3
     assert all(outfit["occasion"] == occasion for outfit in outfits)
+    for outfit in outfits:
+        assert all(item["layer_type"] == "midlayer" for item in outfit["items"] if item["type"] == "hoodie")
+        if profile_name in {"office", "elevated social"}:
+            assert all(item["name"] != "Print tee" for item in outfit["items"])
     if profile_name == "lounge":
-        assert all(len(outfit["items"]) == 2 for outfit in outfits)
+        assert all(len(outfit["items"]) in {2, 3} for outfit in outfits)
         assert all("commute" not in outfit["style_notes"] for outfit in outfits)
         assert all(
             {item["type"] for item in outfit["items"]} & {"pants"}
@@ -527,7 +535,7 @@ async def test_profile_and_alias_through_suggestion_api(
             for outfit in outfits
         )
     else:
-        assert all(len(outfit["items"]) == 4 for outfit in outfits)
+        assert all(len(outfit["items"]) in {4, 5} for outfit in outfits)
         assert all("Test winter coat" in outfit["style_notes"] for outfit in outfits)
     persisted = (await db_session.scalars(
         select(Outfit).where(Outfit.user_id == test_user.id)
@@ -559,7 +567,8 @@ async def test_deadline_falls_back_without_retrying_ollama(monkeypatch, endpoint
         SimpleNamespace(_get_headers=dict), endpoint, profile, slots, weather(-10), "", "", 3
     )
     assert len(outfits) == 3
-    assert all(len(outfit["items"]) == 2 and not outfit["_ai_model"] for outfit in outfits)
+    assert all(len(outfit["items"]) in {2, 3} and not outfit["_ai_model"] for outfit in outfits)
+    assert all("base" in outfit["layers"] and "outerwear" not in outfit["layers"] for outfit in outfits)
     client.post.assert_awaited_once()
 
 

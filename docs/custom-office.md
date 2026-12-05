@@ -91,13 +91,41 @@ The NAS benchmark ran three consecutive Casual batches per revision at 10°C usi
 
 Phase 4 filtered 33–36 incompatible base-and-layer pairs per request, planned 768–816 indoor combinations in about 1 ms, and ranked the results in 4–5 ms. One model proposal failed validation and was replaced by a valid deterministic combination.
 
+## Phase 4.1 required underlayers and Office graphics
+
+The structured base slot accepts ordinary tees, henleys, polos, button-up shirts, and suitable knitwear. Flannels and eligible crewneck or V-neck sweaters can also enter the midlayer slot. The model is encouraged to put those sweaters over a shirt when practical. Turtlenecks can stand alone.
+
+Sweatshirts, pullover and zip-up hoodies, cardigans, overshirts, and sweater vests require a compatible base top. The model and deterministic fallback use the same eligibility checks. A required thin undershirt contributes to the garment's ordinary warmth allowance. An incompatible or overly warm combination is excluded as a whole. The commuting outerwear slot follows its existing rules.
+
+Office and Work apply a dedicated graphic rule to indoor upper garments using pattern and subtype metadata. Their otherwise eligible casual pieces remain available. Casual and Lounge allow graphic tees, and Elevated Social keeps its existing restrictions. The Office graphic exclusion also applies before the legacy shortlist and cache lookup. Required underlayers are validated in the structured path. Scheduled and other legacy modes retain their existing layering behavior.
+
+Closed indoor layers such as sweatshirts and pullover hoodies supply the visually dominant top for variety checks. An underlying tee still contributes to the full indoor outfit identity, saved items, suggestion history, and wear records. Older records use their existing layer assignments and garment metadata.
+
+The isolated regression suite passed 607 tests with the stock prompt, including the scheduled worker tests. A second run with the production prompt passed 282 tests, with the two stock-prompt wording checks below deselected.
+
+### Phase 4.1 benchmark
+
+Each revision handled three consecutive Work requests at 15°C through the isolated NAS API with Gemma 4 E2B and the same synthetic wardrobe. Each run started with the model unloaded. The shortlist retained 12 base tops, four bottoms, four footwear choices, two commuting jackets, and six midlayers plus the empty choice.
+
+| Measurement | Phase 4 | Phase 4.1 |
+| --- | ---: | ---: |
+| Cold request | 19.7 s | 18.9 s |
+| Warm requests | 12.4 s, 12.6 s | 12.5 s, 13.3 s |
+| Model selections / deterministic fallback | 8 / 1 | 9 / 0 |
+| Distinct indoor outfits / exact repeats | 9 / 0 | 9 / 0 |
+| Layered / simple outfits | 2 / 7 | 8 / 1 |
+| Sweatshirts or hoodies saved over a base | 0 | 8 |
+
+Phase 4.1 produced nine distinct combinations of visible top, bottom, and footwear across the three batches. Every selected sweatshirt or hoodie had a base top, and no outfit included a graphic tee. Candidate combination planning and ranking took 10–12 ms combined per request in this sample.
+
 ## Verify and deploy
 
 Run these checks from `backend` with an isolated PostgreSQL database and Redis instance. With the stock image prompt, run the suite without the final `-k` line. The existing custom prompt differs from upstream in the two wording checks named below.
 
 ```sh
-python -m py_compile app/services/recommendation_service.py tests/test_structured_layers.py
-python -m pytest -q tests/test_structured_layers.py tests/test_structured_rotation.py \
+python -m py_compile app/services/recommendation_service.py tests/test_layering_semantics.py
+python -m pytest -q tests/test_layering_semantics.py tests/test_structured_layers.py \
+  tests/test_structured_rotation.py \
   tests/test_recommendation_bottoms.py \
   tests/test_structured_office.py \
   tests/test_recommendation_service.py tests/test_notification_workers.py \
@@ -139,3 +167,9 @@ To roll back, restore the Phase 3.1 service file and recreate the same two conta
 Phase 4 stays in the existing read-only recommendation service bind mount for both the backend and worker. Keep the Compose configuration and the existing prompt. Take a copy of the working Phase 3.2 service, then use the same approved two-container recreation command documented above. Verify both mounted hashes, backend health, and worker startup. The isolated layering tests verify that the standard suggestion and feedback APIs can save, display, and record wear for both upper garments.
 
 To roll back, restore the Phase 3.2 service file and recreate the backend and worker. The Phase 3.2 file SHA-256 is `98ee6ad8f5b9e1c1a421cc60ccfd65556015b1c37a33d267a61416fdc7f5105d`. Phase 4 outfits and their layer assignments remain in the existing tables.
+
+### Phase 4.1 rollout and rollback
+
+Phase 4.1 uses the same service file in the existing read-only backend and worker mounts. Back up the deployed Phase 4 file before applying the tested revision. After approval, recreate both services with the same Compose command, then verify each file hash, backend readiness, and worker startup.
+
+To roll back, restore the Phase 4 service file and recreate the backend and worker. The Phase 4 file SHA-256 is `f2f2da4c9ffc3c94c98042fb379a2332ec26ccf9ca434cdbd417e4b35c9b317f`. Saved outfits retain their existing layer assignments.
