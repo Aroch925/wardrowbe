@@ -4,6 +4,7 @@ import json
 import logging
 import re
 import time
+from collections import OrderedDict
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
 from itertools import product
@@ -231,7 +232,7 @@ class RecommendationService:
                 ClothingItem.status == ItemStatus.ready,
                 ClothingItem.is_archived.is_(False),
             )
-        )
+        ).execution_options(populate_existing=True)
 
         result = await self.db.execute(query)
         items = list(result.scalars().all())
@@ -841,6 +842,7 @@ class RecommendationService:
                 ) from e
 
         preferences = user.preferences
+        shorts_band = _shorts_weather_band(weather, preferences)
         drop_legwear = stays_above_hot_threshold(weather, preferences)
         context = suggestion_context(
             weather, time_of_day, preferences, getattr(user, "body_measurements", None)
@@ -888,6 +890,26 @@ class RecommendationService:
                     code="ITEMS_NOT_FOUND",
                 )
 
+        eligible = [
+            item for item in candidates if _recommendation_item_eligible(item, occasion, shorts_band)
+        ]
+        if len(eligible) != len(candidates):
+            eligible_types = {item.id: (item.type or "").lower() for item in eligible}
+            if include_items and not set(include_items) <= eligible_types.keys():
+                raise CodedValueError(
+                    "A selected item is unsuitable for this occasion or weather.",
+                    code="SELECTED_ITEMS_INCOMPLETE",
+                )
+            original_types = {item.id: (item.type or "").lower() for item in candidates}
+            # The legacy completeness check normally allows regions the wardrobe cannot fill.
+            # Keep the weather filter from turning an otherwise complete outfit into a partial one.
+            if missing_regions(list(eligible_types), original_types):
+                raise InsufficientWardrobeError(
+                    "The wardrobe has no eligible garments to complete an outfit for this "
+                    "occasion and weather."
+                )
+            candidates = eligible
+
         if len(candidates) < 2:
             raise InsufficientWardrobeError(
                 "Not enough items in wardrobe for recommendation. "
@@ -914,7 +936,7 @@ class RecommendationService:
                 # Old caches are keyed by broad weather bands and can contain generic outfits.
                 return await self._generate_structured(
                     ai_service, endpoint, profile, candidates, user, weather, occasion, exclude_items,
-                    source, scheduled_date, count, item_type_map,
+                    source, scheduled_date, count, item_type_map, shorts_band,
                 )
 
         # Check cache for pre-generated suggestions (used when count is 1)
@@ -1019,6 +1041,10 @@ class RecommendationService:
                 prompt,
                 flags=re.DOTALL,
             )
+        if shorts_band == "hot" and _shorts_fit_occasion(occasion) and any(
+            _regular_shorts(entry.item) for entry in scored
+        ):
+            prompt += "\nFor this warm weather, prefer regular shorts when they suit the occasion."
 
         logger.info(
             f"Generating recommendation for user {user.id}, "
@@ -1158,6 +1184,7 @@ class RecommendationService:
         scheduled_date: date | None,
         count: int,
         item_type_map: dict[UUID, str],
+        shorts_band: str,
     ) -> list[Outfit]:
         latitude = float(user.location_lat) if user.location_lat is not None else None
         season = get_season(get_user_today(user).month, latitude)
@@ -1165,14 +1192,18 @@ class RecommendationService:
 
         preferences_text = self._format_preferences_for_prompt(user.preferences)
         outfits, number_map = await _structured_generate(
-            ai_service, endpoint, profile, slots, weather, preferences_text, commute_note, count
+            ai_service, endpoint, profile, slots, weather, preferences_text, commute_note, count,
+            prefer_shorts=shorts_band == "hot" and _shorts_fit_occasion(occasion),
         )
 
         # A garment can be archived, deleted or sent to the wash during inference.
         available = await self.get_candidate_items(
             user, weather, occasion, user.preferences, exclude_items
         )
-        available_ids = {item.id for item in available}
+        available_ids = {
+            item.id for item in available
+            if _recommendation_item_eligible(item, occasion, shorts_band)
+        }
         required_regions = {"upper", "lower"}
         if not profile.optional_footwear:
             required_regions.add("feet")
@@ -1191,12 +1222,14 @@ class RecommendationService:
                 )
             validated.append((outfit_data, item_ids))
 
-        return [
+        saved = [
             await self._save_outfit(
                 data, item_ids, item_type_map, user, weather, occasion, source, scheduled_date
             )
             for data, item_ids in validated
         ]
+        _log_structured_repeats(user.id, profile.name, slots, validated)
+        return saved
 
     async def generate_recommendation(
         self,
@@ -1249,6 +1282,16 @@ _RUNNING_SHOE_DESCRIPTION = re.compile(
 _GRAPHIC_TOP = re.compile(r"\b(graphics?|logo print|screen print)\b")
 _DISTRESSED_DENIM = re.compile(r"\b(distressed|ripped|destroyed|torn|frayed)\b")
 _SMART_SHOE_BOTTOM = re.compile(r"\b(chinos?|trousers?|tailored pants|dress pants|slacks)\b")
+_SWIMWEAR_SUBTYPE = re.compile(
+    r"\b(?:swim(?:ming)?\s*(?:trunks?|shorts?|suits?|wear)|board\s*shorts?|bathing\s*suits?)\b"
+)
+_SWIMWEAR_OCCASIONS = {"beach", "swimming"}
+_HOT_SHORTS_OCCASIONS = {
+    "beach", "swimming", "lounge", "travel", "outdoor", "sporty", "sport",
+    "gym", "running", "hiking",
+}
+_SHORTS_MIN_C = 18.3
+_SHORTS_PREFERRED_C = 23.9
 
 _RAIN_SHELL = re.compile(r"\b(waterproof|rain ?(?:shell|coat|jacket)|poncho|gore tex)\b")
 _WIND_SHELL = re.compile(r"\b(windproof|wind ?(?:breaker|shell|jacket)|3 in 1 winter jacket)\b")
@@ -1362,6 +1405,44 @@ def _garment_terms(*values: str | None) -> str:
     return re.sub(r"[^a-z0-9]+", " ", " ".join(value for value in values if value).lower()).strip()
 
 
+def _cold_comfort_shift(cold_threshold: float) -> float:
+    return max(-SENSITIVITY_SHIFT, min(SENSITIVITY_SHIFT, cold_threshold - DEFAULT_COLD_THRESHOLD))
+
+
+def _shorts_weather_band(weather: WeatherData, preferences: UserPreference | None) -> str:
+    cold_threshold, _ = _resolve_temp_thresholds(preferences)
+    coolest = weather.feels_like if weather.feels_like is not None else weather.temperature
+    if weather.window_min is not None:
+        coolest = min(coolest, weather.window_min)
+    adjusted = coolest - _cold_comfort_shift(cold_threshold)
+    if adjusted < _SHORTS_MIN_C:
+        return "cold"
+    if adjusted > _SHORTS_PREFERRED_C:
+        return "hot"
+    return "warm"
+
+
+def _recommendation_item_eligible(item: ClothingItem, occasion: str, shorts_band: str) -> bool:
+    occasion_key = occasion.lower()
+    if _SWIMWEAR_SUBTYPE.search(_garment_terms(item.subtype)):
+        return occasion_key in _SWIMWEAR_OCCASIONS
+    if (item.type or "").lower() == "shorts":
+        profile = _OCCASION_PROFILE_NAMES.get(occasion_key)
+        return shorts_band != "cold" and profile not in {"office", "elevated social"}
+    return True
+
+
+def _shorts_fit_occasion(occasion: str) -> bool:
+    key = occasion.lower()
+    return _OCCASION_PROFILE_NAMES.get(key) == "social" or key in _HOT_SHORTS_OCCASIONS
+
+
+def _regular_shorts(item: ClothingItem) -> bool:
+    return (item.type or "").lower() == "shorts" and not _SWIMWEAR_SUBTYPE.search(
+        _garment_terms(item.subtype)
+    )
+
+
 def _footwear_category(item: ClothingItem) -> str:
     item_type = (item.type or "").lower()
     subtype = _garment_terms(item.subtype)
@@ -1451,7 +1532,7 @@ def _commute_conditions(
     weather: WeatherData, preferences: UserPreference | None
 ) -> tuple[float, float, bool, bool]:
     cold_threshold, hot_threshold = _resolve_temp_thresholds(preferences)
-    shift = max(-SENSITIVITY_SHIFT, min(SENSITIVITY_SHIFT, cold_threshold - DEFAULT_COLD_THRESHOLD))
+    shift = _cold_comfort_shift(cold_threshold)
     apparent = weather.feels_like if weather.feels_like is not None else weather.temperature
     forecast = scoring_temp_range(weather)
     if forecast:
@@ -1510,11 +1591,13 @@ def _structured_slots(
     season: str,
 ) -> tuple[dict[str, list[ClothingItem | None]], str]:
     slots: dict[str, list[ClothingItem | None]] = {slot: [] for slot in _STRUCTURED_SLOT_LIMITS}
+    eligible_counts = dict.fromkeys(slots, 0)
     indoor = {}
     for item in candidates:
         slot = _structured_indoor_slot(profile, item)
         if slot:
             indoor[item.id] = (item, slot)
+            eligible_counts[slot] += 1
     ranked = rank_by_fit(
         [item for item, _ in indoor.values()],
         weather, profile.ranking_occasion, season, preferences, None,
@@ -1528,6 +1611,7 @@ def _structured_slots(
         slots["footwear"].insert(0, None)
     if not profile.commute:
         slots["outerwear"] = [None]
+        _log_structured_pool_counts(profile.name, eligible_counts, slots)
         return slots, ""
 
     eligible, required, note = _commute_jackets(
@@ -1550,10 +1634,55 @@ def _structured_slots(
         return -fit, item.last_worn_at or date.min
 
     eligible.sort(key=commute_rank)
+    eligible_counts["outerwear"] = len(eligible)
     slots["outerwear"] = [option.item for option in eligible[:_STRUCTURED_SLOT_LIMITS["outerwear"]]]
     if not required:
         slots["outerwear"].append(None)
+    _log_structured_pool_counts(profile.name, eligible_counts, slots)
     return slots, note
+
+
+def _log_structured_pool_counts(
+    profile: str, eligible: dict[str, int], slots: dict[str, list[ClothingItem | None]]
+) -> None:
+    retained = {slot: sum(item is not None for item in items) for slot, items in slots.items()}
+    logger.info("Structured %s candidate pools eligible=%s retained=%s", profile, eligible, retained)
+
+
+# Bounded, process-local comparisons. Keep digests rather than wardrobe snapshots and
+# emit only aggregates, so logs never identify the user or the garments.
+_STRUCTURED_RECENT: OrderedDict[tuple[UUID, str], tuple[bytes, set[bytes]]] = OrderedDict()
+_STRUCTURED_RECENT_LIMIT = 128
+
+
+def _log_structured_repeats(
+    user_id: UUID,
+    profile: str,
+    slots: dict[str, list[ClothingItem | None]],
+    outfits: list[tuple[dict, list[UUID]]],
+) -> None:
+    pool = hashlib.sha256(json.dumps({
+        slot: [str(item.id) if item is not None else None for item in items]
+        for slot, items in slots.items()
+    }, sort_keys=True).encode()).digest()
+    combinations = [
+        (hashlib.sha256(b"".join(sorted(item_id.bytes for item_id in ids))).digest(),
+         bool(data["_ai_model"]))
+        for data, ids in outfits
+    ]
+    key = (user_id, profile)
+    previous = _STRUCTURED_RECENT.get(key)
+    if previous:
+        model_repeats = sum(digest in previous[1] and model for digest, model in combinations)
+        fallback_repeats = sum(digest in previous[1] and not model for digest, model in combinations)
+        logger.info(
+            "Structured %s previous request same_ordered_pool=%s model_repeats=%d fallback_repeats=%d",
+            profile, pool == previous[0], model_repeats, fallback_repeats,
+        )
+    _STRUCTURED_RECENT[key] = (pool, {digest for digest, _ in combinations})
+    _STRUCTURED_RECENT.move_to_end(key)
+    if len(_STRUCTURED_RECENT) > _STRUCTURED_RECENT_LIMIT:
+        _STRUCTURED_RECENT.popitem(last=False)
 
 
 def _structured_label(item: ClothingItem) -> str:
@@ -1594,6 +1723,8 @@ async def _structured_generate(
     preferences_text: str,
     commute_note: str,
     count: int,
+    *,
+    prefer_shorts: bool = False,
 ) -> tuple[list[dict], dict[int, UUID]]:
     start = time.monotonic()
     for slot, items in slots.items():
@@ -1674,11 +1805,22 @@ async def _structured_generate(
         for slot, choices in options.items()
     }
     jacket_guidance = " Vary jackets only when equally practical for the commute." if profile.commute else ""
+    preferred_bottoms = set()
+    for key, item in options["bottom"].items():
+        if item is not None and _regular_shorts(item):
+            if item.subtype:
+                catalog["bottom"][key] = f"shorts, {catalog['bottom'][key]}"
+            if prefer_shorts:
+                preferred_bottoms.add(key)
+    shorts_guidance = (
+        " Prefer regular shorts for the heat where they suit the outfit."
+        if preferred_bottoms else ""
+    )
     prompt = (
         f"Choose {count} distinct {profile.name} outfits by ID. {profile.guidance} "
         "Use one choice per slot. Favor understated color coordination with one intentional detail. "
         "Use texture, pattern and proportion. Respect explicit preferences. Vary combinations."
-        f"{jacket_guidance} Return only the JSON selections.\n"
+        f"{jacket_guidance}{shorts_guidance} Return only the JSON selections.\n"
         f"Feels like {weather.feels_like} C, {weather.condition}.\n"
         f"{preferences_text}\n{json.dumps(catalog, ensure_ascii=False, separators=(',', ':'))}"
     )
@@ -1696,8 +1838,9 @@ async def _structured_generate(
     }
 
     logger.info(
-        "Structured %s candidates: %s",
-        profile.name, {slot: len(choices) for slot, choices in options.items()},
+        "Structured %s catalog: %s",
+        profile.name,
+        {slot: sum(item is not None for item in choices.values()) for slot, choices in options.items()},
     )
     selected = []
     try:
@@ -1717,13 +1860,17 @@ async def _structured_generate(
     model_count = len(selected)
     while len(selected) < count:
         # Keep valid model choices and fill only from the same vetted inventory.
-        # Product order preserves suitability ranks when alternatives overlap equally.
+        # Prefer shorts in hot weather among equally diverse combinations. Product order
+        # breaks the remaining ties as before.
         choice = min(
             (combo for combo in combinations if combo not in selected),
-            key=lambda combo: sum(
-                proposed == used
-                for outfit in selected
-                for proposed, used in zip(combo[:3], outfit[:3], strict=True)
+            key=lambda combo: (
+                sum(
+                    proposed == used
+                    for outfit in selected
+                    for proposed, used in zip(combo[:3], outfit[:3], strict=True)
+                ),
+                bool(preferred_bottoms) and combo[1] not in preferred_bottoms,
             ),
         )
         selected.append(choice)
