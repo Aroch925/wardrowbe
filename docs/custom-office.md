@@ -32,7 +32,35 @@ The same rules apply before structured slot creation and before the legacy short
 
 - `candidate pools eligible=… retained=…` reports eligible garment counts before the existing caps and retained counts after the caps. The `catalog` line reports the actual candidates after cross-slot compatibility checks. These counts exclude empty choices such as no jacket.
 - The previous-request line reports whether the ordered pools match the last successful request for the same user and profile in that backend process. It counts repeated saved garment combinations separately for model selections and deterministic fallback. The comparison state is bounded and in memory. Logs contain no garment names, IDs, pool fingerprints, or prompts.
-- Structured candidate ranking uses weather, season, formality for the indoor pieces, and explicit preferences. Last-worn date breaks equal fit scores. If those inputs and the database's order of exact ties stay stable, the pools usually stay identical. Earlier suggestions do not affect structured ranking or avoid repeats across requests. Explicit exclusions and same-day rejections can change the pool. Legacy generation still receives its existing wear and suggestion history.
+- In Phase 3.1, stable eligibility and fit often yielded identical pools. Phase 3.2 logs overlap and new candidates per slot and unique garments across consecutive batches. It also logs within-batch similarity, repeated indoor outfits, model selections replaced, and any diversity preferences it had to relax.
+
+## Phase 3.2 rotation
+
+The shortlist still caps tops at 12, bottoms at 8, footwear at 6, and outerwear at 6. When a slot exceeds its cap, the top slot reserves six places for high-suitability garments, four for pieces that have appeared less often or score well on the user's wear preferences, and two for exploration. Other slots scale those shares. Rotation and exploration use garments scoring at least 70% of the best candidate's fit. The model sees less recently suggested indoor pieces earlier in the catalog. Its numeric IDs still resolve in the suitability-ordered catalog used for deterministic selection.
+
+The structured path reads up to 24 saved suggestions from the last 48 hours. Office, Social, and Elevated Social share this comparison history because they have overlapping indoor wardrobes. Lounge has its own history. On-demand, scheduled, and externally authored suggestions count as exposures. Manual and pairing outfits stay outside this history. Actual wear is scored independently from Wardrowbe's wear fields and preferences. Saving a suggestion does not write wear history.
+
+The service prefers distinct indoor combinations across requests and different tops within a batch. It checks the model's selections against the valid candidate combinations and replaces repeats when suitable alternatives exist. A jacket change does not make a new indoor outfit. With a small wardrobe, the service allows repeats after exhausting the available diversity. It keeps weather, availability, and occasion eligibility in force.
+
+Exclusion counts cover unavailable items, laundry, classifications, occasion and weather rules, swimwear, explicit preferences, and request or rejection exclusions. The commute line shows the adjusted apparent temperature and protection decision. The history snapshot is read at the start of a request, so requests issued concurrently can share the same snapshot.
+
+### Phase 3.2 verification
+
+A read-only production audit found two eligible jeans, two other eligible pants, and four eligible footwear items for the sampled Casual conditions. Seven regular shorts were excluded by the cooler forecast window, three swim pieces were reserved for swimming contexts, and four lounge bottoms and one other bottom failed the existing occasion or classification rules. One athletic shoe and one dress shoe fell outside the profile. The sampled warm requests felt like 19.0–19.6°C with low rain chance and light wind, leaving zero eligible commuting jackets under the existing rules. A colder sampled Office request offered four jackets.
+
+The NAS benchmark ran three consecutive Casual requests per revision through Wardrowbe's isolated HTTP API. The synthetic fixture had 68 eligible tops, four bottoms, four footwear items, and zero eligible jackets at 19.6°C. Both revisions used Gemma 4 E2B in one isolated Ollama instance with the production resource limits. The model was unloaded before each revision's first request.
+
+| Measurement | Phase 3.1 | Phase 3.2 |
+| --- | ---: | ---: |
+| Unique tops used across nine outfits | 4 | 6 |
+| Distinct indoor outfits | 5 | 9 |
+| Exact indoor repeats across batches | 4 | 0 |
+| Distinct tops shortlisted | 12 | 16 |
+| New shortlist tops in batches two and three | 0, 0 | 2, 2 |
+| Cold request | 17.7 s | 19.4 s |
+| Warm requests | 8.8 s, 8.8 s | 10.1 s, 9.8 s |
+
+Gemma supplied all nine saved outfits in each run. The Phase 3.2 catalog order changed after the first request. This comparison measured the combined effect of rotation, presentation order, and validation.
 
 ## Verify and deploy
 
@@ -40,7 +68,8 @@ Run these checks from `backend` with an isolated PostgreSQL database and Redis i
 
 ```sh
 python -m py_compile app/services/recommendation_service.py tests/test_recommendation_bottoms.py
-python -m pytest -q tests/test_recommendation_bottoms.py tests/test_structured_office.py \
+python -m pytest -q tests/test_structured_rotation.py tests/test_recommendation_bottoms.py \
+  tests/test_structured_office.py \
   tests/test_recommendation_service.py tests/test_notification_workers.py \
   tests/test_item_scorer.py tests/test_weather_service.py tests/test_weather_override.py \
   tests/test_weather_api.py tests/test_ai_service.py \
@@ -68,3 +97,9 @@ services:
 Merge that volume into the existing worker service config. Keep its existing settings and stock prompt. Back up the Phase 3 service file and Compose override, stage and syntax-check the new service file, and validate the effective config with `docker compose config --quiet`. After approval, replace the custom file and recreate only `backend` and `worker` with `docker compose up -d --no-deps --pull never --force-recreate backend worker`. Verify backend readiness, worker startup, and the mounted file hash in both containers.
 
 For a Phase 3.1 rollback, restore the Phase 3 service file and the previous worker mount configuration from the backup, then recreate those same two services. Expect the Phase 3 file on the backend and the stock service on the worker. The Phase 3 service SHA-256 is `9c353c807dc204f49d0a299b5b8dca7b728cce7400184bfda2fc9b958a71df24`.
+
+### Phase 3.2 rollout and rollback
+
+Phase 3.2 uses the existing backend and worker service mounts. Back up the deployed Phase 3.1 source and Compose override. After approval, replace the service bind-mount source with the reviewed Phase 3.2 file and recreate only the backend and worker using the Phase 3.1 command above. Verify readiness and the mounted hashes on both containers.
+
+To roll back, restore the Phase 3.1 service file and recreate the same two containers. Its SHA-256 is `744526ebcad1d127c32aafb61bdf9bfb62ba341eb2b2d4a6eed61a3162dc31bf`. Rotation uses existing saved outfits, so rollback requires no data changes.

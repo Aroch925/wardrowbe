@@ -290,7 +290,7 @@ async def test_repeat_diagnostics_compare_pools_and_saved_outfit_sources(
     diagnostics = [record.message for record in caplog.records if record.message.startswith("Structured ")]
     assert any("candidate pools eligible={'top': 13" in message and "retained={'top': 12" in message
                for message in diagnostics)
-    assert any("same_ordered_pool=True model_repeats=1 fallback_repeats=2" in message
+    assert any("model_repeats=0 fallback_repeats=0" in message and "new_candidates=" in message
                for message in diagnostics)
     assert all(str(test_user.id) not in message and "Fixture private tee" not in message
                for message in diagnostics)
