@@ -56,6 +56,8 @@ def test_wear_preferences_and_missing_history_are_independent_of_suggestions():
 def test_exact_indoor_repeats_lose_even_when_model_changes_the_jacket(caplog):
     model = [("1", "4", "7", "10"), ("1", "4", "7", "11"), ("2", "4", "7", "10")]
     varied = [("2", "5", "8", "10"), ("3", "6", "9", "10"), ("1", "6", "8", "10")]
+    model = [recommendations.StructuredLook(*choice, "none") for choice in model]
+    varied = [recommendations.StructuredLook(*choice, "none") for choice in varied]
     ids = {number: UUID(int=number) for number in range(1, 12)}
     history = recommendations.RotationHistory(
         Counter({ids[1]: 6}), {frozenset(ids[index] for index in (1, 4, 7))}, b"batch",
@@ -74,6 +76,7 @@ def test_exact_indoor_repeats_lose_even_when_model_changes_the_jacket(caplog):
 
 def test_rotation_relaxes_when_only_one_indoor_combination_exists(caplog):
     choices = [("1", "2", "none", "3"), ("1", "2", "none", "4")]
+    choices = [recommendations.StructuredLook(*choice, "none") for choice in choices]
     ids = {number: UUID(int=number) for number in range(1, 5)}
     history = recommendations.RotationHistory(Counter(), {frozenset([ids[1], ids[2]])}, b"")
     with caplog.at_level(logging.INFO, logger=recommendations.__name__):
@@ -94,6 +97,7 @@ async def test_catalog_order_can_change_without_renumbering_garments(monkeypatch
         "bottom": [garment("pants", "chinos")],
         "footwear": [garment("sneakers")],
         "outerwear": [None],
+        "midlayer": [None],
     }
     history = recommendations.RotationHistory(Counter({exposed.id: 2}), set(), b"history")
 
@@ -143,7 +147,7 @@ async def test_three_requests_rotate_the_catalog_and_share_history_across_occasi
         choices = {slot: sorted(items, key=lambda key: 0 if key == "none" else int(key))
                    for slot, items in catalog.items()}
         selection = [
-            dict(zip(catalog, (choices["top"][0], bottom, choices["footwear"][0], "none")))
+            dict(zip(catalog, (choices["top"][0], bottom, choices["footwear"][0], "none", "none")))
             for bottom in choices["bottom"][:3]
         ]
         return {"choices": [{"message": {"content": json.dumps({"outfits": selection})}}]}

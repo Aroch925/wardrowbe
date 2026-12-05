@@ -62,13 +62,43 @@ The NAS benchmark ran three consecutive Casual requests per revision through War
 
 Gemma supplied all nine saved outfits in each run. The Phase 3.2 catalog order changed after the first request. This comparison measured the combined effect of rotation, presentation order, and validation.
 
+## Phase 4 indoor layering
+
+The structured path offers a separate midlayer slot with up to six candidates and a `none` choice. It uses the existing rotation for the midlayer shortlist. Shirts and knitwear can keep their standalone eligibility while also entering the midlayer pool. The service uses type, subtype, fabric, fit, formality, pattern, and relevant caption details to recognize open shirts, overshirts, cardigans, zip-up hoodies, crewneck and V-neck sweaters, and sweater vests. The same garment gets one request ID even when it can appear in multiple slots.
+
+Layer pairings are checked for structure, fit, and combined warmth before inference. The same allowed combinations govern model selections and fallback. The service excludes insulated jackets, shells, and recognizable 3-in-1 configurations from the indoor pool. The wardrobe schema has no link between physical jacket configurations, so this relies on the garments' existing type and subtype metadata. Color, texture, and pattern coordination remain with the model.
+
+The layer decision uses the user's cold sensitivity and the available wearing-window forecast. Below 55°F the prompt and deterministic fallback favor some layered looks. Layers remain optional from 55–65°F. At the warmer end of a forecast, only light combinations pass, and when the entire window is above 75°F the indoor layer slot stays empty. Combined warmth and restrictive fit can rule out layering even in colder weather. The commuting jacket uses the same Phase 2 rules as before.
+
+Layered outfits are saved through the existing item and outfit tables. The service writes `base`, `midlayer`, and `outerwear` assignments. Existing validation and ordering use the assigned garment roles for that outfit. Wardrowbe's wardrobe types remain intact. The suggestion screen already displays the layer labels and the API returns garments in saved order. History and wear logging continue to use the actual item IDs.
+
+Recent suggestions use those assignments when available, with canonical garment roles as the fallback for older records. The diversity check compares both full indoor outfits and their core base top, bottom, and footwear. A commuting jacket does not change either identity. Planning validates base and layer pairs once and groups all compatible jackets behind each indoor combination. Ranking uses one representative jacket per indoor outfit plus model-selected alternatives, with additional jacket variants available for very small wardrobes.
+
+### Phase 4 benchmark
+
+The NAS benchmark ran three consecutive Casual batches per revision at 10°C using the same synthetic wardrobe, isolated test data, and Gemma 4 E2B. Each revision started with the model unloaded. The shortlist retained 12 base tops, four bottoms, four footwear choices, and two commuting jackets. Phase 4 also retained six of nine eligible midlayers plus the empty option.
+
+| Measurement | Phase 3.2 | Phase 4 |
+| --- | ---: | ---: |
+| Cold request | 17.3 s | 19.8 s |
+| Warm requests | 10.5 s, 10.4 s | 12.9 s, 12.7 s |
+| Unique base tops | 7 | 7 |
+| Unique midlayers | 0 | 4 |
+| Layered / simple outfits | 0 / 9 | 4 / 5 |
+| Distinct indoor outfits and distinct cores | 9 / 9 | 9 / 9 |
+| Exact indoor repeats | 0 | 0 |
+| Model selections / deterministic fallback | 9 / 0 | 8 / 1 |
+
+Phase 4 filtered 33–36 incompatible base-and-layer pairs per request, planned 768–816 indoor combinations in about 1 ms, and ranked the results in 4–5 ms. One model proposal failed validation and was replaced by a valid deterministic combination.
+
 ## Verify and deploy
 
 Run these checks from `backend` with an isolated PostgreSQL database and Redis instance. With the stock image prompt, run the suite without the final `-k` line. The existing custom prompt differs from upstream in the two wording checks named below.
 
 ```sh
-python -m py_compile app/services/recommendation_service.py tests/test_recommendation_bottoms.py
-python -m pytest -q tests/test_structured_rotation.py tests/test_recommendation_bottoms.py \
+python -m py_compile app/services/recommendation_service.py tests/test_structured_layers.py
+python -m pytest -q tests/test_structured_layers.py tests/test_structured_rotation.py \
+  tests/test_recommendation_bottoms.py \
   tests/test_structured_office.py \
   tests/test_recommendation_service.py tests/test_notification_workers.py \
   tests/test_item_scorer.py tests/test_weather_service.py tests/test_weather_override.py \
@@ -103,3 +133,9 @@ For a Phase 3.1 rollback, restore the Phase 3 service file and the previous work
 Phase 3.2 uses the existing backend and worker service mounts. Back up the deployed Phase 3.1 source and Compose override. After approval, replace the service bind-mount source with the reviewed Phase 3.2 file and recreate only the backend and worker using the Phase 3.1 command above. Verify readiness and the mounted hashes on both containers.
 
 To roll back, restore the Phase 3.1 service file and recreate the same two containers. Its SHA-256 is `744526ebcad1d127c32aafb61bdf9bfb62ba341eb2b2d4a6eed61a3162dc31bf`. Rotation uses existing saved outfits, so rollback requires no data changes.
+
+### Phase 4 rollout and rollback
+
+Phase 4 stays in the existing read-only recommendation service bind mount for both the backend and worker. Keep the Compose configuration and the existing prompt. Take a copy of the working Phase 3.2 service, then use the same approved two-container recreation command documented above. Verify both mounted hashes, backend health, and worker startup. The isolated layering tests verify that the standard suggestion and feedback APIs can save, display, and record wear for both upper garments.
+
+To roll back, restore the Phase 3.2 service file and recreate the backend and worker. The Phase 3.2 file SHA-256 is `98ee6ad8f5b9e1c1a421cc60ccfd65556015b1c37a33d267a61416fdc7f5105d`. Phase 4 outfits and their layer assignments remain in the existing tables.

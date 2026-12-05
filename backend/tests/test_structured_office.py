@@ -178,6 +178,7 @@ async def test_schema_and_descriptions_follow_validated_selection(monkeypatch, e
         "bottom": [jeans],
         "footwear": [shoes],
         "outerwear": [jackets["wool"], jackets["sherpa"], None],
+        "midlayer": [None],
     }
     jackets["sherpa"].name = "Test lined jacket"
 
@@ -187,9 +188,9 @@ async def test_schema_and_descriptions_follow_validated_selection(monkeypatch, e
         assert set(array["items"]["properties"]["outerwear"]["enum"]) == {"5", "6", "none"}
         assert array["items"]["additionalProperties"] is False
         outfits = [
-            {"top": "2", "bottom": "3", "footwear": "4", "outerwear": "6"},
-            {"top": "2", "bottom": "3", "footwear": "4", "outerwear": "6"},
-            {"top": "1", "bottom": "3", "footwear": "999", "outerwear": "none"},
+            {"top": "2", "bottom": "3", "footwear": "4", "outerwear": "6", "midlayer": "none"},
+            {"top": "2", "bottom": "3", "footwear": "4", "outerwear": "6", "midlayer": "none"},
+            {"top": "1", "bottom": "3", "footwear": "999", "outerwear": "none", "midlayer": "none"},
         ]
         return {"choices": [{"message": {"content": json.dumps({"outfits": outfits})}}]}
 
@@ -220,7 +221,7 @@ async def test_wardrobe_with_one_combination_gets_one_complete_outfit(monkeypatc
         OFFICE,
         {
             "top": [garment("polo")], "bottom": [garment("jeans")],
-            "footwear": [garment("boots")], "outerwear": [None],
+            "footwear": [garment("boots")], "outerwear": [None], "midlayer": [None],
         },
         weather(2),
         "",
@@ -436,12 +437,13 @@ async def test_elevated_dress_shoes_require_a_compatible_complete_outfit(monkeyp
         "bottom": [jeans, chinos],
         "footwear": [dress, casual],
         "outerwear": [None],
+        "midlayer": [None],
     }
 
     def response(body):
         outfits = [
-            {"top": "1", "bottom": "3", "footwear": "5", "outerwear": "none"},
-            {"top": "2", "bottom": "4", "footwear": "5", "outerwear": "none"},
+            {"top": "1", "bottom": "3", "footwear": "5", "outerwear": "none", "midlayer": "none"},
+            {"top": "2", "bottom": "4", "footwear": "5", "outerwear": "none", "midlayer": "none"},
         ]
         return {"choices": [{"message": {"content": json.dumps({"outfits": outfits})}}]}
 
