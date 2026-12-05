@@ -421,9 +421,12 @@ class RecommendationService:
                     cores.setdefault(outfit_id, set()).add(item_id)
                 if role == "top":
                     base_tops.setdefault(outfit_id, set()).add(item_id)
-                elif role == "midlayer" and _midlayer_style(
-                    item_type, subtype, material, caption,
-                ) in _CLOSED_LAYER_KINDS:
+                elif (role == "bottom" and item_type == "suit") or (
+                    role == "midlayer" and (
+                        item_type == "blazer"
+                        or _midlayer_style(item_type, subtype, material, caption) in _CLOSED_LAYER_KINDS
+                    )
+                ):
                     covered_tops[outfit_id] = item_id
         for outfit_id, layer_id in covered_tops.items():
             core = cores.setdefault(outfit_id, set())
@@ -1001,14 +1004,14 @@ class RecommendationService:
             original_types = {item.id: (item.type or "").lower() for item in candidates}
             # The legacy completeness check normally allows regions the wardrobe cannot fill.
             # Keep the weather filter from turning an otherwise complete outfit into a partial one.
-            if missing_regions(list(eligible_types), original_types):
+            if not (endpoint and profile.name == "formal") and missing_regions(list(eligible_types), original_types):
                 raise InsufficientWardrobeError(
                     "The wardrobe has no eligible garments to complete an outfit for this "
                     "occasion and weather."
                 )
             candidates = eligible
 
-        if len(candidates) < 2:
+        if len(candidates) < 2 and not (endpoint and profile.name == "formal"):
             raise InsufficientWardrobeError(
                 "Not enough items in wardrobe for recommendation. "
                 "Please add more items or adjust filters."
@@ -1308,6 +1311,14 @@ class RecommendationService:
             item.id: item for item in available
             if _recommendation_item_eligible(item, occasion, shorts_band)
         }
+        if profile.commute:
+            jackets, jacket_required, _ = _commute_jackets([
+                _commute_outerwear(item) for item in available_by_id.values() if item.type in _OUTERWEAR_TYPES
+            ], weather, user.preferences)
+            commute_ids = {entry.item.id for entry in jackets}
+        else:
+            jacket_required, commute_ids = False, set()
+        wet = profile.commute and _commute_conditions(weather, user.preferences)[2]
         required_regions = {"upper", "lower"}
         if not profile.optional_footwear:
             required_regions.add("feet")
@@ -1322,6 +1333,14 @@ class RecommendationService:
             layers = {role: UUID(item_id) for role, item_id in outfit_data["layers"].items()}
             base = available_by_id[layers["base"]]
             midlayer = available_by_id[layers["midlayer"]] if "midlayer" in layers else None
+            lower_and_shoes = {
+                _structured_indoor_slot(profile, available_by_id[item_id]): available_by_id[item_id]
+                for item_id in picked_ids if item_id not in layers.values()
+            }
+            bottom = lower_and_shoes.get("bottom")
+            shoe = lower_and_shoes.get("footwear")
+            jacket = layers.get("outerwear")
+            kind = _midlayer_kind(profile, midlayer) if midlayer else None
             # Give the standard slot validator and ordering the roles the garments
             # play in this outfit. The wardrobe's types and API item metadata stay intact.
             outfit_types = {
@@ -1333,7 +1352,13 @@ class RecommendationService:
                 set(item_ids) != set(picked_ids)
                 or not required_regions <= covered_regions(item_ids, outfit_types)
                 or _structured_indoor_slot(profile, base) != "top"
-                or (midlayer and not _compatible_midlayer(profile, base, midlayer, comfort))
+                or (midlayer and not (kind and _compatible_midlayer(profile, base, midlayer, comfort, kind=kind)))
+                or (not shoe and not profile.optional_footwear)
+                or (jacket not in commute_ids if jacket is not None else jacket_required)
+                or not bottom
+                or not _compatible_silhouette(
+                    _silhouette_for(bottom, kind), profile, base, bottom, shoe, kind, comfort, wet,
+                )
             ):
                 raise AIRecommendationError(
                     f"A {profile.name} outfit could not be completed with the available garments.",
@@ -1441,6 +1466,11 @@ _DEPENDENT_TOP_SUBTYPE = re.compile(
 _STANDALONE_KNIT = re.compile(r"\b(turtle ?neck|mock (?:neck|turtle ?neck))\b")
 _HOODIE_SUBTYPE = re.compile(r"\bhoodies?\b")
 _SWEATSHIRT_SUBTYPE = re.compile(r"\bsweat ?shirts?\b")
+_DRESS_SHIRT = re.compile(r"\b(dress shirt|button (?:up|down)|oxford|poplin|broadcloth)\b")
+_DRESS_TROUSERS = re.compile(r"\b(dress pants|dress trousers|tailored (?:pants|trousers)|slacks)\b")
+_SPECIAL_DRESS_CODE = re.compile(r"\b(tuxedo|dinner jacket|black tie|white tie|tailcoat)\b")
+_CASUAL_TAILORING = re.compile(r"\b(denim|cargo|corduroy|chinos?|sweatpants|joggers?|track pants)\b")
+_OPEN_FOOTWEAR = re.compile(r"\b(open toe|slingback|sandal|mules?)\b")
 _STRUCTURED_SLOT_LIMITS = {"top": 12, "bottom": 8, "footwear": 6, "outerwear": 6, "midlayer": 6}
 _STRUCTURED_LAYER_TYPES = {"base": "t-shirt", "midlayer": "cardigan", "outerwear": "jacket"}
 _STRUCTURED_INFERENCE_TIMEOUT = 35
@@ -1455,6 +1485,27 @@ _COMMUTE_NO_JACKET = (65 - 32) * 5 / 9
 
 
 @dataclass(frozen=True)
+class Silhouette:
+    # All structures use a base, one lower-body choice, and the profile's
+    # footwear and commute rules. The lower body and indoor layer identify
+    # which structure applies, including whether an indoor layer is required.
+    name: str
+    lower_body: str
+    indoor_layer: str
+    batch_limit_with_separates: int | None = None
+
+
+_SEPARATES = Silhouette("separates", "separates", "optional")
+_OVERALLS = Silhouette("overalls", "overalls", "optional", 1)
+_TAILORED = Silhouette("tailored separates", "separates", "blazer")
+_SUIT = Silhouette("suit", "suit", "none", 1)
+_SILHOUETTES = {shape.name: shape for shape in (_SEPARATES, _OVERALLS, _TAILORED, _SUIT)}
+_ALTERNATIVE_POOL_LIMIT = 3
+_DRESSY = {"business-casual", "formal", "very-formal"}
+_FORMAL = {"formal", "very-formal"}
+
+
+@dataclass(frozen=True)
 class OccasionProfile:
     name: str
     ranking_occasion: str
@@ -1462,6 +1513,7 @@ class OccasionProfile:
     tops: frozenset[str]
     bottoms: frozenset[str]
     footwear: frozenset[str]
+    silhouettes: tuple[Silhouette, ...] = (_SEPARATES,)
     refined: bool = False
     exclude_graphics: bool = False
     allow_athletic_clothing: bool = True
@@ -1521,6 +1573,7 @@ _OCCASION_PROFILES = {
         tops=_CASUAL_TOPS,
         bottoms=frozenset({"jeans", "trousers"}),
         footwear=frozenset({"casual"}),
+        silhouettes=(_SEPARATES, _TAILORED),
         exclude_graphics=True,
     ),
     "social": OccasionProfile(
@@ -1530,6 +1583,7 @@ _OCCASION_PROFILES = {
         tops=_CASUAL_TOPS,
         bottoms=frozenset({"jeans", "trousers", "shorts"}),
         footwear=frozenset({"casual"}),
+        silhouettes=(_SEPARATES, _OVERALLS, _TAILORED),
         allow_athletic_clothing=False,
     ),
     "elevated social": OccasionProfile(
@@ -1543,6 +1597,7 @@ _OCCASION_PROFILES = {
         tops=_CASUAL_TOPS,
         bottoms=frozenset({"jeans", "trousers"}),
         footwear=frozenset({"casual", "dress"}),
+        silhouettes=(_SEPARATES, _TAILORED, _SUIT),
         refined=True,
         exclude_graphics=True,
         allow_athletic_clothing=False,
@@ -1556,6 +1611,21 @@ _OCCASION_PROFILES = {
         footwear=frozenset({"indoor"}),
         commute=False,
         optional_footwear=True,
+    ),
+    "formal": OccasionProfile(
+        name="formal",
+        ranking_occasion="formal",
+        guidance=(
+            "Choose general formal or wedding-guest attire. Prefer complete suits and dress shirts. "
+            "Tailored separates need dress trousers. Use dress shoes. No tie is required."
+        ),
+        tops=frozenset({"shirt", "blouse"}),
+        bottoms=frozenset({"dress trousers"}),
+        footwear=frozenset({"dress"}),
+        silhouettes=(_SUIT, _TAILORED),
+        refined=True,
+        exclude_graphics=True,
+        allow_athletic_clothing=False,
     ),
 }
 
@@ -1577,7 +1647,14 @@ def _structured_profile(occasion: str) -> OccasionProfile | None:
 
 
 def _related_structured_occasions(profile: str) -> tuple[str, ...]:
-    related = {"lounge"} if profile == "lounge" else {"office", "social", "elevated social"}
+    if profile == "lounge":
+        related = {"lounge"}
+    elif profile == "formal":
+        related = {"formal", "elevated social"}
+    else:
+        related = {"office", "social", "elevated social"}
+        if profile == "elevated social":
+            related.add("formal")
     return tuple(occasion for occasion, name in _OCCASION_PROFILE_NAMES.items() if name in related)
 
 
@@ -1588,6 +1665,7 @@ def _candidate_slot(item_type: str | None) -> str:
     return {
         "base_top": "top",
         "bottom": "bottom",
+        "suit": "bottom",
         "footwear": "footwear",
         "outer_layer": "outerwear",
     }.get(ITEM_ROLE.get(kind), "other")
@@ -1601,6 +1679,8 @@ def _history_indoor_role(item_type: str, assigned_layer: str | None) -> str | No
         return "midlayer"
     if layer in {"base", "base top", "base layer"}:
         return "top"
+    if item_type.lower() == "blazer":
+        return "midlayer"
     slot = _candidate_slot(item_type)
     if slot in {"top", "bottom", "footwear"}:
         return slot
@@ -1696,16 +1776,80 @@ def _requires_base_top(item: ClothingItem) -> bool:
     )
 
 
+def _is_dress_shirt(item: ClothingItem) -> bool:
+    subtype = _garment_terms(item.subtype)
+    return (
+        item.type in {"shirt", "blouse"}
+        and not _is_graphic(item)
+        and not _LAYER_SHIRT.search(subtype)
+        and not re.search(r"\b(henley|hawaiian|camp collar|rugby|polo)\b", subtype)
+        and (item.formality in _DRESSY or bool(_DRESS_SHIRT.search(subtype)))
+    )
+
+
+def _is_dress_trousers(item: ClothingItem) -> bool:
+    terms = _garment_terms(item.subtype, item.material)
+    return (
+        item.type == "pants"
+        and not _CASUAL_TAILORING.search(terms)
+        and not _ATHLETIC_SUBTYPE.search(terms)
+        and (item.formality in _FORMAL or bool(_DRESS_TROUSERS.search(terms)))
+    )
+
+
+def _is_athletic(item: ClothingItem) -> bool:
+    return "athletic" in (item.style or []) or bool(_ATHLETIC_SUBTYPE.search(_garment_terms(item.subtype)))
+
+
+def _tailoring_only_slot(profile: OccasionProfile, item: ClothingItem) -> str | None:
+    # Elevated Social keeps the standard separates pool while admitting a few
+    # dressier pieces specifically for blazers and suits.
+    if profile.name != "elevated social" or item.formality not in _FORMAL or _is_athletic(item):
+        return None
+    if _is_dress_shirt(item) and not _requires_base_top(item):
+        return "top"
+    if _is_dress_trousers(item):
+        return "bottom"
+    return None
+
+
+def _structured_lower_body(profile: OccasionProfile, item: ClothingItem) -> str:
+    kind = (item.type or "").lower()
+    if kind not in {"overalls", "suit"}:
+        return "separates"
+    if not any(shape.lower_body == kind for shape in profile.silhouettes) or _is_athletic(item):
+        return ""
+    if kind == "suit" and (
+        item.formality in {"very-casual", "casual"}
+        or _SPECIAL_DRESS_CODE.search(_garment_terms(item.subtype))
+    ):
+        return ""
+    return kind
+
+
 def _structured_indoor_slot(profile: OccasionProfile, item: ClothingItem) -> str | None:
     item_type = (item.type or "").lower()
     subtype = _garment_terms(item.subtype)
     formality = (item.formality or "").lower()
     if ITEM_ROLE.get(item_type) == "footwear":
+        if profile.name == "formal" and item_type in {"sneakers", "sandals"}:
+            return None
         return "footwear" if _footwear_category(item) in profile.footwear else None
+    if item_type in {"overalls", "suit"}:
+        return "bottom" if _structured_lower_body(profile, item) else None
+    if profile.name == "formal":
+        if _is_athletic(item) or _requires_base_top(item):
+            return None
+        if _is_dress_shirt(item):
+            return "top"
+        return "bottom" if _is_dress_trousers(item) else None
+    tailoring_slot = _tailoring_only_slot(profile, item)
+    if tailoring_slot:
+        return tailoring_slot
     if formality in {"formal", "very-formal"} or (not profile.commute and formality == "business-casual"):
         return None
 
-    athletic = "athletic" in (item.style or []) or _ATHLETIC_SUBTYPE.search(subtype)
+    athletic = _is_athletic(item)
     if athletic and not profile.allow_athletic_clothing:
         return None
     if item_type in profile.tops:
@@ -1789,13 +1933,26 @@ def _midlayer_style(
 
 def _midlayer_kind(profile: OccasionProfile, item: ClothingItem) -> str | None:
     formality = (item.formality or "").lower()
+    if (item.type or "").lower() == "blazer":
+        if _TAILORED not in profile.silhouettes or _is_athletic(item) or _is_graphic(item):
+            return None
+        metadata = _garment_terms(item.subtype, item.material)
+        if _SPECIAL_DRESS_CODE.search(metadata) or _INSULATED.search(metadata) or _RAIN_SHELL.search(metadata):
+            return None
+        if profile.name == "formal" and (
+            _CASUAL_TAILORING.search(metadata) or formality not in _DRESSY
+        ):
+            return None
+        if profile.name in {"office", "social"} and formality in {"very-casual", "formal", "very-formal"}:
+            return None
+        return "blazer"
+    if profile.name == "formal":
+        return None
     if formality in {"formal", "very-formal"} or (not profile.commute and formality == "business-casual"):
         return None
     if profile.exclude_graphics and _is_graphic(item):
         return None
-    if not profile.allow_athletic_clothing and (
-        "athletic" in (item.style or []) or _ATHLETIC_SUBTYPE.search(_garment_terms(item.subtype))
-    ):
+    if not profile.allow_athletic_clothing and _is_athletic(item):
         return None
     kind = _midlayer_style(item.type, item.subtype, item.material, item.ai_description)
     if profile.refined and kind in {"zip hoodie", "pullover hoodie", "sweatshirt", "zip sweatshirt"}:
@@ -1822,18 +1979,49 @@ def _indoor_warmth(item: ClothingItem) -> int:
     return 1
 
 
+def _tailoring_weather_ok(item: ClothingItem, comfort: LayerComfort) -> bool:
+    # These are coarse exclusions for explicit fabric/weight extremes. Regular
+    # fabric and season suitability is still ranked by Wardrowbe's item scorer.
+    warmth = _indoor_warmth(item)
+    if warmth >= 3 and comfort.warmest > _SHORTS_PREFERRED_C:
+        return False
+    if warmth >= 2 and comfort.warmest >= 30:
+        return False
+    if item.type in {"suit", "overalls"} and comfort.coolest < 0:
+        terms = _garment_terms(item.subtype, item.material)
+        if "linen" in terms or set(item.season or ()) == {"summer"}:
+            return False
+    return True
+
+
+def _polished_top(item: ClothingItem) -> bool:
+    return (
+        item.type in {"shirt", "blouse", "polo", "sweater", "t-shirt"}
+        and not _is_graphic(item)
+        and not _is_athletic(item)
+        and (item.tags or {}).get("fit") != "oversized"
+        and item.formality != "very-casual"
+        and not re.search(r"\b(hawaiian|rugby)\b", _garment_terms(item.subtype))
+    )
+
+
 def _compatible_midlayer(
     profile: OccasionProfile, base: ClothingItem, layer: ClothingItem, comfort: LayerComfort,
     *, kind: str | None = None,
 ) -> bool:
     kind = kind or _midlayer_kind(profile, layer)
     if (
-        not kind or base.id == layer.id or comfort.coolest > 23.9
+        not kind or base.id == layer.id or (kind != "blazer" and comfort.coolest > 23.9)
         or _structured_indoor_slot(profile, base) != "top"
     ):
         return False
     base_heat, layer_heat = _indoor_warmth(base), _indoor_warmth(layer)
-    if comfort.warmest >= 18.3 and (layer_heat > 1 or base_heat > 1):
+    if kind == "blazer":
+        if not _polished_top(base) or not _tailoring_weather_ok(layer, comfort):
+            return False
+        if not _tailoring_weather_ok(base, comfort):
+            return False
+    elif comfort.warmest >= 18.3 and (layer_heat > 1 or base_heat > 1):
         return False
     combined_limit = 4 if comfort.warmest < 12.8 else 3
     # A thin required undershirt is part of wearing the outer garment normally.
@@ -2014,15 +2202,36 @@ def _structured_slots(
     slots: dict[str, list[ClothingItem | None]] = {slot: [] for slot in _STRUCTURED_SLOT_LIMITS}
     eligible_counts = dict.fromkeys(slots, 0)
     indoor: dict[str, list[ClothingItem]] = {"top": [], "bottom": [], "footwear": []}
+    alternative_bottoms: dict[str, list[ClothingItem]] = {"overalls": [], "suit": []}
+    dressier: dict[str, list[ClothingItem]] = {"top": [], "bottom": []}
     jacket_options = []
     layer_options = []
+    comfort = comfort or _layer_comfort(weather, preferences)
+    conditions = _commute_conditions(weather, preferences) if profile.commute else None
+    wet = bool(conditions and conditions[2])
     for item in candidates:
         slot = _structured_indoor_slot(profile, item)
         layer_kind = _midlayer_kind(profile, item)
         if layer_kind:
             layer_options.append((item, layer_kind))
         if slot:
-            indoor[slot].append(item)
+            kind = (item.type or "").lower()
+            if kind in alternative_bottoms:
+                if not _tailoring_weather_ok(item, comfort):
+                    if exclusions is not None:
+                        exclusions.add("weather", item.type)
+                    continue
+                alternative_bottoms[kind].append(item)
+            elif _tailoring_only_slot(profile, item):
+                dressier[slot].append(item)
+            else:
+                if slot == "footwear" and profile.name == "formal" and not _tailored_shoe_weather(
+                    item, comfort, wet,
+                ):
+                    if exclusions is not None:
+                        exclusions.add("weather", item.type)
+                    continue
+                indoor[slot].append(item)
             eligible_counts[slot] += 1
         elif (item.type or "").lower() in _OUTERWEAR_TYPES and profile.commute:
             jacket_options.append(_commute_outerwear(item))
@@ -2034,31 +2243,49 @@ def _structured_slots(
 
     today = user_today or weather.timestamp.date()
 
-    def shortlist(garments: list[ClothingItem], slot: str) -> list[ClothingItem]:
+    def shortlist(garments: list[ClothingItem], limit: int) -> list[ClothingItem]:
         fit = {
             item.id: prod(_fit_factors(item, weather, profile.ranking_occasion, season, preferences, None))
             for item in garments
         }
         wear = _wear_factors(garments, preferences, today)
         ranked = sorted(garments, key=lambda item: (-fit[item.id], -wear[item.id]))
-        return _rotating_shortlist(ranked, fit, wear, _STRUCTURED_SLOT_LIMITS[slot], history)
+        return _rotating_shortlist(ranked, fit, wear, limit, history)
 
     for slot, garments in indoor.items():
-        slots[slot] = shortlist(garments, slot)
+        slots[slot] = shortlist(garments, _STRUCTURED_SLOT_LIMITS[slot])
+    for garments in alternative_bottoms.values():
+        slots["bottom"].extend(shortlist(garments, _ALTERNATIVE_POOL_LIMIT))
+    for slot, garments in dressier.items():
+        slots[slot].extend(shortlist(garments, _ALTERNATIVE_POOL_LIMIT))
 
-    comfort = comfort or _layer_comfort(weather, preferences)
     layers = []
+    blazers = []
     for layer, kind in layer_options:
         if any(
             _compatible_midlayer(profile, top, layer, comfort, kind=kind)
             for top in slots["top"]
         ):
-            layers.append(layer)
-    eligible_counts["midlayer"] = len(layers)
-    slots["midlayer"] = [None, *shortlist(layers, "midlayer")]
+            (blazers if kind == "blazer" else layers).append(layer)
+    eligible_counts["midlayer"] = len(layers) + len(blazers)
+    slots["midlayer"] = [
+        None, *shortlist(layers, _STRUCTURED_SLOT_LIMITS["midlayer"]),
+        *shortlist(blazers, _ALTERNATIVE_POOL_LIMIT),
+    ]
+    if profile.name == "elevated social" and (alternative_bottoms["suit"] or blazers):
+        dress_shoes = [
+            shoe for shoe in indoor["footwear"]
+            if _footwear_category(shoe) == "dress" and _tailored_shoe_weather(shoe, comfort, wet)
+        ]
+        # The casual footwear shortlist can rank every dress shoe below its
+        # suitability floor. Keep a small, rotated pool for the tailored looks.
+        retained = {shoe.id for shoe in slots["footwear"]}
+        slots["footwear"].extend(
+            shoe for shoe in shortlist(dress_shoes, 2) if shoe.id not in retained
+        )
     logger.info(
         "Structured %s indoor layers rejected before shortlist=%d",
-        profile.name, len(layer_options) - len(layers),
+        profile.name, len(layer_options) - eligible_counts["midlayer"],
     )
 
     if profile.optional_footwear:
@@ -2096,7 +2323,7 @@ def _structured_slots(
             if option.item.id not in jacket_ids:
                 exclusions.add("weather", option.item.type)
         exclusions.log(profile.name)
-        apparent, _, wet, windy = _commute_conditions(weather, preferences)
+        apparent, _, wet, windy = conditions
         logger.info(
             "Structured %s commute adjusted_apparent_c=%.1f wet=%s windy=%s "
             "required=%s protection_gap=%s",
@@ -2214,21 +2441,94 @@ def _structured_selection(
     return selected, rejected
 
 
+def _silhouette_for(bottom: ClothingItem, layer_kind: str | None) -> Silhouette:
+    if bottom.type == "suit":
+        return _SUIT
+    if bottom.type == "overalls":
+        return _OVERALLS
+    return _TAILORED if layer_kind == "blazer" else _SEPARATES
+
+
+def _tailored_shoe_weather(shoe: ClothingItem, comfort: LayerComfort, wet: bool) -> bool:
+    terms = _garment_terms(shoe.subtype, shoe.material)
+    if (wet or comfort.coolest < 4.4) and _OPEN_FOOTWEAR.search(terms):
+        return False
+    return not (wet and shoe.material in {"suede", "canvas"} and not _RAIN_SHELL.search(terms))
+
+
+def _compatible_silhouette(
+    shape: Silhouette,
+    profile: OccasionProfile,
+    top: ClothingItem,
+    bottom: ClothingItem,
+    shoe: ClothingItem | None,
+    layer_kind: str | None,
+    comfort: LayerComfort,
+    wet: bool,
+) -> bool:
+    if shape not in profile.silhouettes:
+        return False
+    if shape.indoor_layer == "none" and layer_kind is not None:
+        return False
+    if shape.indoor_layer == "optional" and layer_kind == "blazer":
+        return False
+    if shape in {_SEPARATES, _OVERALLS} and (
+        _tailoring_only_slot(profile, top) or _tailoring_only_slot(profile, bottom)
+    ):
+        return False
+    if shape == _SEPARATES:
+        # Keep the existing dress-shoe pairing rule for Elevated Social separates.
+        return shoe is None or _footwear_category(shoe) != "dress" or (
+            top.type in {"shirt", "polo", "blouse", "sweater"}
+            and bottom.type == "pants"
+            and (_SMART_SHOE_BOTTOM.search(_garment_terms(bottom.subtype)) or bottom.formality == "business-casual")
+        )
+    if not shoe or not _tailored_shoe_weather(shoe, comfort, wet):
+        return False
+    if shape == _OVERALLS:
+        return (
+            _tailoring_weather_ok(bottom, comfort)
+            and _footwear_category(shoe) == "casual"
+            and top.type in {"t-shirt", "top", "shirt", "polo", "blouse", "sweater"}
+            and _indoor_warmth(top) < 3
+            and (top.tags or {}).get("fit") != "oversized"
+            and (not layer_kind or layer_kind in {"open shirt", "cardigan", "zip hoodie", "zip sweatshirt"})
+        )
+    if shape == _SUIT:
+        return (
+            _tailoring_weather_ok(bottom, comfort)
+            and _tailoring_weather_ok(top, comfort)
+            and _footwear_category(shoe) == "dress"
+            and (
+                _is_dress_shirt(top)
+                or (profile.name != "formal" and _polished_top(top) and top.type in {"polo", "sweater"})
+            )
+        )
+    if profile.name == "formal":
+        return _is_dress_trousers(bottom) and _is_dress_shirt(top) and _footwear_category(shoe) == "dress"
+    if bottom.type == "jeans":
+        return not _DISTRESSED_DENIM.search(_garment_terms(bottom.subtype)) and _footwear_category(shoe) == "casual"
+    if bottom.type != "pants":
+        return False
+    return _footwear_category(shoe) != "dress" or _is_dress_trousers(bottom) or bool(
+        _SMART_SHOE_BOTTOM.search(_garment_terms(bottom.subtype))
+    )
+
+
 def _structured_combinations(
     options: dict[str, dict[str, ClothingItem | None]],
     profile: OccasionProfile,
     comfort: LayerComfort,
+    *, wet: bool = False,
 ) -> tuple[dict[tuple, tuple[str, ...]], int]:
-    dress_shoes = {
-        key for key, item in options["footwear"].items()
-        if item is not None and _footwear_category(item) == "dress"
+    bottoms = {
+        key: item for key, item in options["bottom"].items()
+        if item is not None and _structured_indoor_slot(profile, item) == "bottom"
     }
-    tailored_bottoms = {
-        key for key, item in options["bottom"].items()
-        if item is not None and item.type == "pants" and (
-            _SMART_SHOE_BOTTOM.search(_garment_terms(item.subtype))
-            or item.formality == "business-casual"
-        )
+    shoes = {
+        key: item for key, item in options["footwear"].items()
+        if (item is None and profile.optional_footwear)
+        or (item is not None and _structured_indoor_slot(profile, item) == "footwear")
     }
     pairings: dict[str, dict[str, tuple[str, ...]]] = {}
     rejected_layers = 0
@@ -2259,14 +2559,14 @@ def _structured_combinations(
         pairings[top_key] = pairs
 
     result = {}
-    for top, bottom, footwear in product(options["top"], options["bottom"], options["footwear"]):
-        if footwear in dress_shoes and (
-            options["top"][top].type not in {"shirt", "polo", "blouse", "sweater"}
-            or bottom not in tailored_bottoms
-        ):
-            continue
+    for top, bottom, footwear in product(options["top"], bottoms, shoes):
         for layer, jackets in pairings[top].items():
-            result[top, bottom, footwear, layer] = jackets
+            kind = layer_kinds.get(layer)
+            shape = _silhouette_for(bottoms[bottom], kind)
+            if _compatible_silhouette(
+                shape, profile, options["top"][top], bottoms[bottom], shoes[footwear], kind, comfort, wet,
+            ):
+                result[top, bottom, footwear, layer] = jackets
     return result, rejected_layers
 
 
@@ -2282,18 +2582,32 @@ def _choose_structured_batch(
     *,
     covering_layers: frozenset[str] = frozenset(),
     knits_to_layer: frozenset[str] = frozenset(),
+    lower_body_shapes: dict[str, Silhouette] | None = None,
+    blazer_layers: frozenset[str] = frozenset(),
 ) -> list[StructuredLook]:
+    lower_body_shapes = lower_body_shapes or {}
+    shapes = {
+        look: lower_body_shapes.get(look.bottom, _TAILORED if look.midlayer in blazer_layers else _SEPARATES)
+        for look in combinations
+    }
+    has_separates = _SEPARATES in shapes.values()
     model_order = {look: index for index, look in enumerate(proposed)}
     indoor = {
         look: frozenset(number_map[int(key)] for key in look.indoor if key != "none")
         for look in combinations
     }
     visible_tops = {
-        look: look.midlayer if look.midlayer in covering_layers else look.top for look in combinations
+        look: (
+            look.bottom if shapes[look] in {_SUIT, _OVERALLS}
+            else look.midlayer if look.midlayer in covering_layers or look.midlayer in blazer_layers
+            else look.top
+        )
+        for look in combinations
     }
     cores = {
         look: frozenset(
-            number_map[int(key)] for key in (visible_tops[look], look.bottom, look.footwear)
+            number_map[int(key)]
+            for key in (look.top if shapes[look] == _OVERALLS else visible_tops[look], look.bottom, look.footwear)
             if key != "none"
         )
         for look in combinations
@@ -2302,6 +2616,7 @@ def _choose_structured_batch(
     used_indoor: set[frozenset[UUID]] = set()
     used_cores: set[frozenset[UUID]] = set()
     used_tops: Counter[str] = Counter()
+    used_shapes: Counter[Silhouette] = Counter()
     recent_repeats = 0
     max_shared = 0
     layered = 0
@@ -2314,6 +2629,8 @@ def _choose_structured_batch(
             pieces in history.indoor_outfits,
             core in used_cores,
             used_tops[visible_tops[look]],
+            profile == "formal" and core in history.core_outfits,
+            profile == "formal" and shapes[look] != _SUIT,
             max(shared, default=0),
             sum(shared),
             core in history.core_outfits,
@@ -2326,7 +2643,15 @@ def _choose_structured_batch(
         )
 
     while len(selected) < count:
-        choice = min((look for look in combinations if look not in selected), key=rank)
+        choice = min((
+            look for look in combinations
+            if look not in selected and (
+                not has_separates or shapes[look].batch_limit_with_separates is None
+                or used_shapes[shapes[look]] < shapes[look].batch_limit_with_separates
+            )
+        ), key=rank, default=None)
+        if choice is None:
+            break
         pieces, core = indoor[choice], cores[choice]
         max_shared = max([max_shared, *(len(core & cores[prior]) for prior in selected)])
         recent_repeats += pieces in history.indoor_outfits
@@ -2334,6 +2659,7 @@ def _choose_structured_batch(
         used_indoor.add(pieces)
         used_cores.add(core)
         used_tops[visible_tops[choice]] += 1
+        used_shapes[shapes[choice]] += 1
         selected.append(choice)
 
     indoor_repeats = len(selected) - len(used_indoor)
@@ -2347,6 +2673,10 @@ def _choose_structured_batch(
         len(used_cores), max_shared, recent_repeats,
         indoor_repeats, top_reuses, len(proposed), model_replaced, layered, len(selected) - layered,
         bool(recent_repeats or indoor_repeats or top_reuses),
+    )
+    logger.info(
+        "Structured %s silhouettes=%s capped_batch=%s",
+        profile, {shape.name: size for shape, size in used_shapes.items()}, len(selected) < count,
     )
     return selected
 
@@ -2368,8 +2698,15 @@ async def _structured_generate(
     start = time.monotonic()
     for slot, items in slots.items():
         if not items:
+            missing = slot
+            if profile.name == "formal":
+                missing = {
+                    "top": "dress shirt",
+                    "bottom": "complete suit or dress trousers",
+                    "footwear": "dress footwear suitable for the weather",
+                }.get(slot, slot)
             raise AIRecommendationError(
-                f"No available {profile.name} {slot} to complete this outfit.",
+                f"No available {profile.name} {missing} to complete this outfit.",
                 code="OUTFIT_INCOMPLETE",
             )
 
@@ -2389,14 +2726,33 @@ async def _structured_generate(
         options[slot] = choices
 
     comfort = comfort or _layer_comfort(weather, None)
+    wet = profile.commute and _commute_conditions(weather, None)[2]
     planning_started = time.monotonic()
-    allowed, rejected_layers = _structured_combinations(options, profile, comfort)
+    allowed, rejected_layers = _structured_combinations(options, profile, comfort, wet=wet)
     if not allowed:
         raise AIRecommendationError(
+            "No complete formal outfit is available. A dress shirt and dress footwear need "
+            "a weather-suitable complete suit or a dress blazer with dress trousers."
+            if profile.name == "formal" else
             f"No available {profile.name} footwear pairs with the eligible tops and bottoms.",
             code="OUTFIT_INCOMPLETE",
         )
 
+    lower_body_shapes = {
+        key: _SILHOUETTES[item.type] for key, item in options["bottom"].items()
+        if item.type in {"overalls", "suit"}
+    }
+    blazer_layers = frozenset(
+        key for key, item in options["midlayer"].items() if item is not None and item.type == "blazer"
+    )
+    shape_counts = Counter(
+        lower_body_shapes.get(bottom, _TAILORED if layer in blazer_layers else _SEPARATES)
+        for _, bottom, _, layer in allowed
+    )
+    if shape_counts[_SEPARATES] and any(shape.batch_limit_with_separates for shape in shape_counts):
+        count = min(count, sum(
+            min(size, shape.batch_limit_with_separates or size) for shape, size in shape_counts.items()
+        ))
     # Score one representative jacket per indoor choice. Model-picked jackets stay
     # eligible, and alternate jackets need enumeration only in a very small wardrobe.
     combinations = [
@@ -2458,6 +2814,10 @@ async def _structured_generate(
                for key, item in choices.items()}
         for slot, choices in options.items()
     }
+    for key, shape in lower_body_shapes.items():
+        if key in catalog["bottom"]:
+            label = "complete matching suit" if shape == _SUIT else "overalls"
+            catalog["bottom"][key] = f"{label}, {catalog['bottom'][key]}"
     layer_kinds = {}
     for key, item in options["midlayer"].items():
         if item is not None:
@@ -2494,12 +2854,23 @@ async def _structured_generate(
         " Prefer regular shorts for the heat where they suit the outfit."
         if preferred_bottoms else ""
     )
+    silhouette_guidance = ""
+    if shape_counts[_SUIT]:
+        silhouette_guidance += " A complete suit goes in bottom with a dressy top, dress shoes and no midlayer."
+    if shape_counts[_TAILORED]:
+        silhouette_guidance += " A blazer goes in midlayer with a polished top and trousers or suitable jeans."
+        if profile.name == "formal":
+            silhouette_guidance += " For Formal, use dress trousers with the blazer."
+    if shape_counts[_OVERALLS]:
+        silhouette_guidance += " Overalls take the bottom slot. Use a slim or regular top and an open layer or none."
+    if shape_counts[_SEPARATES] and (shape_counts[_OVERALLS] or shape_counts[_SUIT]):
+        silhouette_guidance += " Use at most one overalls or suit outfit when ordinary separates are available."
     prompt = (
         f"Choose {count} distinct {profile.name} outfits by ID. {profile.guidance} "
         "Use one choice per slot. Favor understated color coordination with one intentional detail. "
         "Use texture, pattern and proportion. Respect explicit preferences. "
         "Use different tops and vary bottoms and footwear when practical."
-        f"{jacket_guidance}{shorts_guidance}{layer_guidance} Return only the JSON selections.\n"
+        f"{jacket_guidance}{shorts_guidance}{layer_guidance}{silhouette_guidance} Return only the JSON selections.\n"
         f"Feels like {weather.feels_like} C, {weather.condition}.\n"
         f"{preferences_text}\n{json.dumps(catalog, ensure_ascii=False, separators=(',', ':'))}"
     )
@@ -2544,6 +2915,7 @@ async def _structured_generate(
         list(dict.fromkeys([*combinations, *proposed])),
         proposed, number_map, history, count, preferred_bottoms, profile.name, layer_target,
         covering_layers=covering_layers, knits_to_layer=knits_to_layer,
+        lower_body_shapes=lower_body_shapes, blazer_layers=blazer_layers,
     )
     logger.info(
         "Structured %s combinations ranked model_rejected=%d in %.3fs",
@@ -2557,7 +2929,10 @@ async def _structured_generate(
         top, bottom, footwear, outerwear, midlayer = [
             item.name or _structured_label(item) if item is not None else None for item in garments
         ]
-        visible_top = midlayer if selection.midlayer in covering_layers else top
+        shape = lower_body_shapes.get(
+            selection.bottom, _TAILORED if selection.midlayer in blazer_layers else _SEPARATES,
+        )
+        visible_top = midlayer if selection.midlayer in covering_layers or shape == _TAILORED else top
         highlights = [f"{visible_top} paired with {bottom}."]
         style_note = f"Pair {top} with {bottom}."
         if outerwear:
@@ -2574,6 +2949,14 @@ async def _structured_generate(
                 style_note = f"Layer {midlayer} over {top}."
             if outerwear:
                 style_note += f" Remove {outerwear} indoors."
+        if shape == _OVERALLS:
+            style_note = f"Wear {top} under {bottom}."
+            if midlayer:
+                style_note += f" Wear {midlayer} open over the overalls."
+        if shape == _SUIT:
+            style_note = f"Wear {top} with {bottom} and {footwear}."
+        if shape in {_SUIT, _OVERALLS} and outerwear:
+            style_note += f" Wear {outerwear} for the commute and remove it indoors."
         if commute_note:
             style_note = f"{style_note} {commute_note}"
         layers = {
@@ -2586,11 +2969,12 @@ async def _structured_generate(
         outfits.append({
             "items": [int(key) for key in selection if key != "none"],
             "layers": layers,
-            "headline": f"{visible_top} & {bottom}",
+            "headline": f"{bottom} with {top}" if shape in {_SUIT, _OVERALLS} else f"{visible_top} & {bottom}",
             "highlights": highlights,
             "styling_tip": style_note,
             "_ai_model": endpoint.text_model if selection in proposed else None,
             "_ai_endpoint": endpoint.name if selection in proposed else None,
+            "_silhouette": shape.name,
         })
 
     logger.info(

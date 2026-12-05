@@ -118,13 +118,49 @@ Each revision handled three consecutive Work requests at 15°C through the isola
 
 Phase 4.1 produced nine distinct combinations of visible top, bottom, and footwear across the three batches. Every selected sweatshirt or hoodie had a base top, and no outfit included a graphic tee. Candidate combination planning and ranking took 10–12 ms combined per request in this sample.
 
+## Phase 5 outfit silhouettes
+
+Standard separates and their layering rules remain available for Office, Social, Elevated Social, and Lounge. Alternatives share the existing five-slot catalog, single Gemma 4 E2B call, 35-second inference deadline, and deterministic validation and fallback.
+
+| Silhouette | Occasions | Required garments |
+| --- | --- | --- |
+| Standard or layered separates | Office, Social, Elevated Social, Lounge | Base top, ordinary bottom, and footwear where required by the existing profile |
+| Overalls | Casual, Weekend, Party | Base top, overalls, and casual footwear |
+| Tailored separates | Office, Social, Elevated Social, Formal, Wedding | Compatible base top, blazer, separate bottom, and appropriate footwear |
+| Complete suit | Elevated Social, Formal, Wedding | Suitable base top, a complete `suit` entry, and dress footwear |
+
+Overalls fill the single lower-body slot. They can take an open indoor layer if it is compatible. The batch offers at most one overalls outfit when ordinary separates are available. The same limit applies to complete suits in Elevated Social when ordinary separates are available. Office keeps its graphic and footwear rules. Blazers occupy the one indoor styling-layer slot and leave the commuting jacket slot available. Formal tailoring requires dress trousers and dress footwear. A complete suit occupies the lower-body slot and includes its own jacket.
+
+Formal and Wedding use general formal-guest rules, prefer complete suits, and also allow sufficiently dressy tailored separates. If the eligible inventory cannot make a formal outfit, the API returns `OUTFIT_INCOMPLETE` with the missing requirements. The suggestion request has no dress-code field. Tuxedos and other explicit ceremonial pieces are outside this profile, and it adds no necktie requirement. Wardrowbe has no component linkage for separately stored suit jackets and trousers. Those pieces can be considered as tailored separates when suitably classified. Dresses and jumpsuits retain their existing legacy handling.
+
+The ordinary shortlist limits remain in use, with up to three entries added per relevant alternative category. Elevated Social also retains up to two dress-shoe candidates when tailored options are available. The same fit, wear, and exposure rotation applies to each pool. Explicitly heavy tailoring is excluded in hot conditions, and lightweight summer suits or overalls are excluded when the forecast includes freezing conditions. Open or rain-sensitive shoes are screened for the relevant conditions. Commuting protection and missing-protection notices still use the existing weather rules.
+
+Exact indoor outfit identity keeps every actual garment. The visible comparison uses the suit or blazer as the dominant tailored garment and gives overalls additional weight in batch variety. Changing the commuting coat leaves both indoor comparisons intact. Persisted outfit records keep their Wardrowbe item types, UUIDs, canonical order, and layer assignments. Scheduled single-outfit, mandatory-item, unsupported occasion, and non-Gemma generation still use the legacy path.
+
+The isolated backend regression suite passed 634 tests with the stock prompt. The recommendation and worker suite passed 362 tests with the production prompt and the two stock-prompt wording checks deselected.
+
+### Phase 5 benchmark
+
+Each scenario generated three consecutive batches of three outfits through an isolated NAS API with Gemma 4 E2B and a synthetic wardrobe. The model was unloaded before each cold request. Each scenario used a fresh suggestion history.
+
+| Occasion | Conditions | Cold | Warm | Saved silhouettes | Model / deterministic | Model proposals rejected |
+| --- | --- | ---: | ---: | --- | ---: | ---: |
+| Casual | 17°C, dry | 20.0 s | 13.3 s, 14.1 s | 7 separates, 2 overalls | 6 / 3 | 3 |
+| Office | 4°C, dry | 20.6 s | 12.6 s, 13.5 s | 9 separates | 6 / 3 | 3 |
+| Elevated Social | 15°C, dry | 20.1 s | 14.5 s, 14.6 s | 5 separates, 3 tailored, 1 suit | 7 / 2 | 2 |
+| Formal | 4°C, rain | 19.1 s | 12.0 s, 12.2 s | 6 suits, 3 tailored | 2 / 7 | 1 |
+
+Across the 36 outfits, each occasion had zero exact indoor or visible outfit repeats. The rainy Formal run saved a suitable commuting coat in all nine outfits. It used six distinct suit-and-shoe combinations, then selected fresh tailored outfits. The largest catalog produced 3,006 planned indoor combinations, and planning plus ranking took at most 108 ms per request.
+
+With a wardrobe containing only ordinary separates, a warm Casual batch returned three valid outfits in 13.1 seconds. The same wardrobe returned an incomplete-inventory response for Formal before sending an inference request.
+
 ## Verify and deploy
 
 Run these checks from `backend` with an isolated PostgreSQL database and Redis instance. With the stock image prompt, run the suite without the final `-k` line. The existing custom prompt differs from upstream in the two wording checks named below.
 
 ```sh
-python -m py_compile app/services/recommendation_service.py tests/test_layering_semantics.py
-python -m pytest -q tests/test_layering_semantics.py tests/test_structured_layers.py \
+python -m py_compile app/services/recommendation_service.py tests/test_structured_silhouettes.py
+python -m pytest -q tests/test_structured_silhouettes.py tests/test_layering_semantics.py tests/test_structured_layers.py \
   tests/test_structured_rotation.py \
   tests/test_recommendation_bottoms.py \
   tests/test_structured_office.py \
@@ -173,3 +209,9 @@ To roll back, restore the Phase 3.2 service file and recreate the backend and wo
 Phase 4.1 uses the same service file in the existing read-only backend and worker mounts. Back up the deployed Phase 4 file before applying the tested revision. After approval, recreate both services with the same Compose command, then verify each file hash, backend readiness, and worker startup.
 
 To roll back, restore the Phase 4 service file and recreate the backend and worker. The Phase 4 file SHA-256 is `f2f2da4c9ffc3c94c98042fb379a2332ec26ccf9ca434cdbd417e4b35c9b317f`. Saved outfits retain their existing layer assignments.
+
+### Phase 5 rollout and rollback
+
+The Phase 5 runtime change is confined to the recommendation service. The backend and worker already mount this file read-only. Verify and back up the active Phase 4.1 service, prompt, and Compose override. Stage the service from the reviewed Phase 5 commit and syntax-check it in the deployed image. Validate the Compose config and, after approval, replace the host service file atomically. Run `docker compose up -d --no-deps --pull never --force-recreate --wait backend worker`. Verify the mounted file SHA-256 in both containers, backend readiness, and worker startup.
+
+To roll back, restore the Phase 4.1 service from the backup and recreate both services with the same command. Its service SHA-256 is `8b766c7d41550e58e05092a2dc558471eb3fa526e13bf470dca374ef550d19cf`. Phase 5 saved outfits use existing Wardrowbe records and remain readable after rollback.

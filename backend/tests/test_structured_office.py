@@ -301,8 +301,8 @@ async def test_full_inventory_filters_and_persists_structured_choices(
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "case",
-    ["mandatory", "single", "remote", "different_model",
-     "business-casual", "interview", "formal", "wedding", "travel", "gym", "beach", "running"],
+    ["mandatory", "single", "remote", "different_model", "mandatory-formal", "single-wedding",
+     "business-casual", "interview", "travel", "gym", "beach", "running"],
 )
 async def test_unsupported_requests_keep_legacy_ai_path(monkeypatch, endpoint, case):
     candidates = [garment("shirt"), garment("jeans"), garment("boots")]
@@ -326,13 +326,17 @@ async def test_unsupported_requests_keep_legacy_ai_path(monkeypatch, endpoint, c
     legacy = recommendations.AIRecommendationError("legacy path", code="TEST_LEGACY")
     ai = SimpleNamespace(_endpoints=[endpoint], generate_text=AsyncMock(side_effect=legacy))
     monkeypatch.setattr(recommendations, "AIService", lambda **kwargs: ai)
+    occasion = {
+        "mandatory": "office", "single": "office", "remote": "office", "different_model": "office",
+        "mandatory-formal": "formal", "single-wedding": "wedding",
+    }.get(case, case)
     with pytest.raises(recommendations.AIRecommendationError, match="legacy path"):
         await service.generate_recommendations(
             user,
-            case if case not in {"mandatory", "single", "remote", "different_model"} else "office",
+            occasion,
             weather(4),
-            include_items=[candidates[0].id] if case == "mandatory" else None,
-            single_outfit=case == "single",
+            include_items=[candidates[0].id] if case.startswith("mandatory") else None,
+            single_outfit=case.startswith("single"),
             time_of_day=TimeOfDay.morning,
         )
     ai.generate_text.assert_awaited_once()
@@ -391,7 +395,7 @@ def test_profile_restrictions_use_category_metadata():
     assert office["footwear"] == [sneakers]
     elevated = profile_slots("date")
     assert elevated["top"] == [plain]
-    assert set(elevated["bottom"]) == {chinos, jeans}
+    assert set(elevated["bottom"]) == {chinos, jeans, suit}
     assert set(elevated["footwear"]) == {sneakers, oxfords}
     lounge = profile_slots("lounge")
     assert {graphics, graphic_subtype, plain} <= set(lounge["top"])
